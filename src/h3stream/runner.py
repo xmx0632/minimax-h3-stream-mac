@@ -1,0 +1,407 @@
+"""Guarded end-to-end T2V runner assembled from the streamed MLX stages.
+
+This code path is complete enough to begin real-weight validation, but remains
+explicitly experimental until the gates in ``VALIDATION.md`` pass on the target
+16 GB machine. It never silently falls back to loading a complete model.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from typing import Callable
+
+import numpy as np
+
+from .config import H3Request
+from .manifest import get_artifact
+from .mlx_dit_shell import streamed_dit_lease
+from .mlx_store import clear_mlx_cache, mlx_memory
+from .mlx_text_stream import TextConfig, encode_token_ids, tokenize_prompt
+from .mlx_vae_stage import decode_audio_rows, decode_video_rows
+from .run_state import RunState, load_state, save_state
+from .storage import artifact_path, sha256_file
+
+
+GIB = 1024**3
+MODEL_FILENAMES = {
+    "transformer": "h3_transformer_mlx_q4",
+    "text_encoder": "qwen3vl_32b_h3_mlx_q4",
+    "video_vae": "h3_video_vae_mlx",
+    "audio_vae": "h3_audio_vae_mlx",
+    "tokenizer": "tokenizer",
+}
+
+
+class ModelSetError(RuntimeError):
+    pass
+
+
+class ExperimentalConsentError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationSummary:
+    output_path: Path
+    run_dir: Path
+    duration_seconds: float
+    steps: int
+    wall_seconds: float
+    audio: bool
+
+
+def resolve_model_paths(model_dir: str | Path, *, audio: bool) -> dict[str, Path]:
+    root = Path(model_dir)
+    keys = ("transformer", "text_encoder", "video_vae", "tokenizer") + (("audio_vae",) if audio else ())
+    return {key: artifact_path(root, get_artifact(MODEL_FILENAMES[key])) for key in keys}
+
+
+def verify_model_paths(
+    model_dir: str | Path,
+    *,
+    audio: bool,
+    verify_sha256: bool = False,
+) -> dict[str, Path]:
+    paths = resolve_model_paths(model_dir, audio=audio)
+    failures: list[str] = []
+    for key, path in paths.items():
+        artifact = get_artifact(MODEL_FILENAMES[key])
+        if not path.is_file():
+            failures.append(f"{key}: missing {path}")
+            continue
+        size = path.stat().st_size
+        if size != artifact.size:
+            failures.append(f"{key}: size {size:,}, expected {artifact.size:,}")
+            continue
+        if verify_sha256:
+            digest = sha256_file(path)
+            if digest != artifact.sha256:
+                failures.append(f"{key}: SHA-256 mismatch")
+    if failures:
+        raise ModelSetError("model set is incomplete or invalid:\n  " + "\n  ".join(failures))
+    return paths
+
+
+def _atomic_npz(path: Path, **arrays: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            np.savez_compressed(handle, **arrays)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _prompt_digest(request: H3Request) -> str:
+    payload = json.dumps(request.as_dict(), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_or_encode_text(
+    paths: dict[str, Path],
+    request: H3Request,
+    run_dir: Path,
+    progress,
+    *,
+    memory_limit_bytes: int,
+) -> object:
+    import mlx.core as mx
+    from .mlx_store import MLXTensorStore
+
+    cache = run_dir / "text_condition.npz"
+    digest = _prompt_digest(request)
+    if cache.exists():
+        with np.load(cache, allow_pickle=False) as data:
+            if str(data["request_sha256"].item()) == digest:
+                hidden = mx.array(data["hidden"].astype(np.float32)).astype(mx.bfloat16)
+                mx.eval(hidden)
+                return hidden
+
+    token_ids = tokenize_prompt(paths["tokenizer"], request.prompt)
+    if len(token_ids) > request.text_tokens_budget:
+        raise ValueError(
+            f"prompt has {len(token_ids)} tokens, over configured budget {request.text_tokens_budget}; "
+            "shorten it or raise --text-tokens"
+        )
+    hidden = encode_token_ids(
+        MLXTensorStore(paths["text_encoder"]),
+        token_ids,
+        cfg=TextConfig(),
+        progress=progress,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    mx.eval(hidden)
+    _atomic_npz(
+        cache,
+        request_sha256=np.array(digest),
+        token_ids=np.array(token_ids, dtype=np.int32),
+        hidden=np.array(hidden.astype(mx.float32)),
+    )
+    return hidden
+
+
+def _build_timestep_plan(layout, video_timesteps, audio_timesteps):
+    import mlx.core as mx
+    from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG, build_row_timesteps
+
+    per_step = []
+    for t, at in zip(video_timesteps.tolist(), audio_timesteps.tolist()):
+        distinct, inverse = build_row_timesteps(layout, float(t), float(at), max(float(t), KEYFRAME_NOISE_AUG), 1.0)
+        per_step.append((np.array(distinct), np.array(inverse)))
+    table = sorted({float(value) for distinct, _inverse in per_step for value in distinct})
+    lookup = {value: index for index, value in enumerate(table)}
+    plan = []
+    for distinct, inverse in per_step:
+        remap = np.array([lookup[float(value)] for value in distinct], dtype=np.int32)
+        plan.append(mx.array(remap[inverse].astype(np.int32)))
+    return mx.array(np.array(table, dtype=np.float32)), plan
+
+
+def _build_schedulers(steps: int):
+    from minimax_h3_mlx.scheduler import MiniMaxH3Scheduler
+
+    video = MiniMaxH3Scheduler(shift=12.0)
+    audio = MiniMaxH3Scheduler(shift=3.0)
+    # N requested integration intervals need N+1 sigma endpoints.
+    video.set_timesteps(steps + 1)
+    audio.set_timesteps(steps + 1)
+    if len(video.timesteps) != steps or len(audio.timesteps) != steps:
+        raise RuntimeError("video/audio schedules did not preserve the requested step count")
+    return video, audio
+
+
+def _load_latest_latents(run_dir: Path, request: H3Request):
+    import mlx.core as mx
+
+    checkpoints = sorted(run_dir.glob("latents-step-*.npz"))
+    if not checkpoints:
+        return None
+    path = checkpoints[-1]
+    with np.load(path, allow_pickle=False) as data:
+        if str(data["request_sha256"].item()) != _prompt_digest(request):
+            raise ValueError(f"checkpoint request mismatch: {path}")
+        step = int(data["completed_step"].item())
+        video = mx.array(data["video_rows"].astype(np.float32))
+        audio = mx.array(data["audio_rows"].astype(np.float32))
+    mx.eval(video, audio)
+    return step, video, audio
+
+
+def _save_latents(run_dir: Path, request: H3Request, completed_step: int, video_rows, audio_rows) -> Path:
+    import mlx.core as mx
+
+    mx.eval(video_rows, audio_rows)
+    path = run_dir / f"latents-step-{completed_step:04d}.npz"
+    _atomic_npz(
+        path,
+        request_sha256=np.array(_prompt_digest(request)),
+        completed_step=np.array(completed_step, dtype=np.int32),
+        video_rows=np.array(video_rows.astype(mx.float32)),
+        audio_rows=np.array(audio_rows.astype(mx.float32)),
+    )
+    return path
+
+
+def generate_experimental(
+    request: H3Request,
+    *,
+    model_dir: str | Path,
+    run_dir: str | Path,
+    output_path: str | Path,
+    accept_experimental: bool,
+    verify_sha256: bool = False,
+    resume: bool = True,
+    memory_limit_gib: float = 12.5,
+    progress: Callable[[str], None] = print,
+) -> GenerationSummary:
+    if not accept_experimental:
+        raise ExperimentalConsentError(
+            "real generation is not yet validated on 16 GB; pass explicit experimental consent"
+        )
+    started = time.perf_counter()
+    paths = verify_model_paths(model_dir, audio=request.decode_audio, verify_sha256=verify_sha256)
+    run_dir = Path(run_dir)
+    output_path = Path(output_path)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    import mlx.core as mx
+    from minimax_h3_mlx.config import DiTConfig
+    from minimax_h3_mlx.media import save_mp4
+    from minimax_h3_mlx.packing import (
+        AUDIO_CHANNELS,
+        build_packed_sequence,
+        patchify_video_latents,
+    )
+
+    limit = int(memory_limit_gib * GIB)
+    mx.set_memory_limit(limit)
+    mx.set_cache_limit(256 * 1024**2)
+
+    video_scheduler, audio_scheduler = _build_schedulers(request.steps)
+    actual_steps = len(video_scheduler.timesteps)
+
+    state_path = run_dir / "state.json"
+    request_payload = request.as_dict()
+    if state_path.exists() and resume:
+        state = load_state(state_path)
+        if state.request != request_payload or state.total_steps != actual_steps:
+            raise ValueError("existing run state belongs to a different request")
+    else:
+        state = RunState(
+            run_id=run_dir.name,
+            total_steps=actual_steps,
+            request=request_payload,
+        )
+        save_state(state_path, state)
+
+    def layer_progress(phase: str, done: int, total: int, active: int) -> None:
+        progress(f"{phase}: {done}/{total}, MLX active {active / GIB:.2f} GiB")
+
+    state.advance(phase="text")
+    save_state(state_path, state)
+    text_embeds = _load_or_encode_text(
+        paths,
+        request,
+        run_dir,
+        layer_progress,
+        memory_limit_bytes=limit,
+    )
+    text_token_count = text_embeds.shape[1]
+    text_tags = np.ones((text_token_count,), dtype=np.int64)
+
+    cfg = DiTConfig()
+    latent_height, latent_width = request.height // 16, request.width // 16
+    layout = build_packed_sequence(
+        text_tags,
+        request.video_latent_frames,
+        latent_height,
+        latent_width,
+        request.audio_latent_frames,
+        cfg.patch_size,
+        (),
+    )
+    timestep_table, timestep_plan = _build_timestep_plan(
+        layout, video_scheduler.timesteps, audio_scheduler.timesteps
+    )
+
+    restored = _load_latest_latents(run_dir, request) if resume else None
+    if restored is None:
+        mx.random.seed(request.seed)
+        initial_video = mx.random.normal(
+            (1, cfg.latents_dim, request.video_latent_frames, latent_height, latent_width)
+        ).astype(mx.float32)
+        video_rows = patchify_video_latents(initial_video, cfg.patch_size)
+        audio_rows = mx.random.normal(
+            (request.audio_latent_frames * AUDIO_CHANNELS, cfg.audio_latents_dim)
+        ).astype(mx.float32)
+        start_step = 0
+    else:
+        start_step, video_rows, audio_rows = restored
+        progress(f"resume: continuing after step {start_step}")
+
+    state.advance(phase="adaln", completed_step=start_step)
+    save_state(state_path, state)
+    with streamed_dit_lease(
+        str(paths["transformer"]),
+        cfg,
+        query_chunk=request.query_chunk,
+    ) as dit:
+        tables = dit.precompute_adaln(timestep_table, progress=layer_progress)
+        state.advance(phase="denoise")
+        save_state(state_path, state)
+        for index in range(start_step, actual_steps):
+            step_started = time.perf_counter()
+            video_pred, audio_pred = dit(
+                video_rows[None].astype(mx.bfloat16),
+                audio_rows[None].astype(mx.bfloat16),
+                text_embeds.astype(mx.bfloat16),
+                timestep_table,
+                timestep_plan[index],
+                layout.token_tags,
+                layout.position_ids,
+                layout.video_indices,
+                layout.audio_indices,
+                layout.text_indices,
+                modulation_tables=tables,
+                progress=layer_progress,
+                memory_limit_bytes=limit,
+            )
+            video_rows = video_scheduler.step(
+                video_pred[0].astype(mx.float32),
+                float(video_scheduler.timesteps[index].item()),
+                video_rows,
+            )
+            audio_rows = audio_scheduler.step(
+                audio_pred[0].astype(mx.float32),
+                float(audio_scheduler.timesteps[index].item()),
+                audio_rows,
+            )
+            mx.eval(video_rows, audio_rows)
+            latent_path = _save_latents(run_dir, request, index + 1, video_rows, audio_rows)
+            state.artifacts["latest_latents"] = str(latent_path)
+            state.advance(completed_step=index + 1)
+            save_state(state_path, state)
+            progress(
+                f"step {index + 1}/{actual_steps}: {time.perf_counter() - step_started:.1f}s, "
+                f"active {mlx_memory().active_bytes / GIB:.2f} GiB"
+            )
+        del tables
+    del text_embeds
+    clear_mlx_cache()
+
+    state.advance(phase="video_decode")
+    save_state(state_path, state)
+    frames = decode_video_rows(
+        video_rows,
+        str(paths["video_vae"]),
+        num_latent_frames=request.video_latent_frames,
+        latent_height=latent_height,
+        latent_width=latent_width,
+        patch_size=cfg.patch_size,
+    )
+    audio = None
+    sample_rate = 32000
+    if request.decode_audio:
+        state.advance(phase="audio_decode")
+        save_state(state_path, state)
+        audio, sample_rate = decode_audio_rows(
+            audio_rows,
+            str(paths["audio_vae"]),
+            num_audio_latents=request.audio_latent_frames,
+        )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    save_mp4(output_path, frames, request.fps, audio=audio, sample_rate=sample_rate)
+    state.artifacts["output"] = str(output_path)
+    state.advance(phase="complete")
+    save_state(state_path, state)
+    return GenerationSummary(
+        output_path=output_path,
+        run_dir=run_dir,
+        duration_seconds=request.duration_seconds,
+        steps=actual_steps,
+        wall_seconds=time.perf_counter() - started,
+        audio=request.decode_audio,
+    )
+
+
+__all__ = [
+    "ExperimentalConsentError",
+    "GenerationSummary",
+    "ModelSetError",
+    "generate_experimental",
+    "resolve_model_paths",
+    "verify_model_paths",
+]

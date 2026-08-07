@@ -1,0 +1,3 @@
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+
+turbo_lora.safetensors is Copyright (c) larryvrh, licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). It is an unmodified copy of minimax_h3_turbo_4step_ema_ckpt850.safetensors from https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora, renamed. As a LoRA trained on MiniMax H3 it is also a derivative of the Works and remains subject to the MiniMax H3 Community License Agreement above.

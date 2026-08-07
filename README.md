@@ -1,0 +1,250 @@
+# MiniMax H3 Stream Mac
+
+English | [简体中文](README.zh-CN.md)
+
+**Run MiniMax H3 on a 16 GB Apple Silicon Mac with layer-by-layer weight streaming.**
+
+MiniMax H3 Stream Mac is a low-memory video generation toolkit for macOS. Instead of loading the
+entire model into unified memory, it indexes monolithic `safetensors` files, loads the text encoder,
+AdaLN projections, 50 DiT blocks, and VAE stages in sequence, and releases each group of weights as
+soon as its computation finishes.
+
+The repository does not include model weights, and installation never downloads them automatically.
+
+## Verified status
+
+A real-weight, end-to-end run has completed on an **Apple M4 Mac with 16 GB unified memory**:
+
+- Resolution: 640×384
+- Video: 124 frames at 24 fps, 5.167 seconds
+- Inference: 16 DiT steps
+- Audio: AAC, 32 kHz, stereo
+- Normal uninterrupted runtime: approximately 50–52 minutes
+- Atomic latent checkpoint after every step, with resume support
+- Final MP4 verified with `ffprobe` for frame count, frame rate, resolution, duration, and audio track
+
+This is a measured result from one hardware configuration, not a performance or quality guarantee
+for every Mac, OS version, background workload, prompt, or seed. Higher resolutions, longer videos,
+and other devices remain experimental.
+
+## How it works
+
+- Streams Qwen3-VL text-encoder layers one at a time
+- Precomputes AdaLN tables once instead of reloading those weights at every sampling step
+- Streams all 50 DiT blocks during each sampling step
+- Chunks attention queries while retaining complete keys and values for global context
+- Saves every latent checkpoint atomically
+- Loads the Video VAE and Audio VAE only after releasing the DiT stage
+- Uses `ffmpeg` to mux the final video and stereo audio into MP4
+
+This design trades model-read bandwidth and runtime for the ability to execute a large model within
+a constrained unified-memory budget.
+
+## Requirements
+
+- Apple Silicon Mac
+- 16 GB or more unified memory recommended
+- macOS
+- Python 3.11 or newer
+- `ffmpeg`
+- ComfyUI is not required
+- Approximately 37.6 GiB for the complete video and audio model set
+- At least 60 GiB of free space recommended on the model volume
+
+Install the base tools with Homebrew:
+
+```bash
+brew install python@3.11 ffmpeg
+```
+
+## Installation
+
+```bash
+git clone https://github.com/AIXF666/minimax-h3-stream-mac.git
+cd minimax-h3-stream-mac
+./scripts/install.command
+```
+
+The installer only creates a local Python virtual environment. It does not download model weights.
+
+Manual installation is also supported:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e .
+```
+
+## Environment check
+
+```bash
+.venv/bin/h3stream doctor --model-dir models
+.venv/bin/h3stream plan --width 640 --height 384 --seconds 5 --steps 16 --audio
+```
+
+`doctor` checks the Mac architecture, memory, free disk space, MLX, and `ffmpeg`. Missing-model
+results are expected before the weights have been downloaded.
+
+## Model license and download
+
+Read [`MINIMAX_H3_LICENSE`](MINIMAX_H3_LICENSE) in full before downloading. MiniMax H3 is **not**
+licensed under MIT. Its MiniMax H3 Community License Agreement contains territory, use,
+redistribution, and commercial terms. You are responsible for determining whether your location and
+use are authorized. This project does not provide legal advice.
+
+After accepting the model license:
+
+```bash
+.venv/bin/h3stream manifest --audio
+.venv/bin/h3stream download \
+  --model-dir models \
+  --audio \
+  --accept-model-license
+```
+
+### Where the model files are stored
+
+`--model-dir` is the destination directory. If you run the command above from the repository root,
+the files are stored in:
+
+```text
+minimax-h3-stream-mac/models/
+├── transformer.safetensors      17.4 GiB
+├── text_encoder.safetensors     14.7 GiB
+├── video_vae.safetensors         4.9 GiB
+├── audio_vae.safetensors       577.2 MiB
+├── config.json
+├── tokenizer.json
+├── tokenizer_config.json
+├── merges.txt
+├── vocab.json
+├── LICENSE
+├── NOTICE
+└── MODIFICATIONS.md
+```
+
+The local `models/` directory is ignored by Git and will never be included in a normal commit.
+
+To keep the 37.6 GiB model set on an external SSD, use an absolute path instead:
+
+```bash
+.venv/bin/h3stream download \
+  --model-dir "/Volumes/H3SSD/MiniMax-H3" \
+  --audio \
+  --accept-model-license
+
+.venv/bin/h3stream verify \
+  --model-dir "/Volumes/H3SSD/MiniMax-H3" \
+  --audio \
+  --sha256
+```
+
+Use the same `--model-dir` path for `doctor`, `verify`, and `generate`. For example:
+
+```bash
+.venv/bin/h3stream generate \
+  --model-dir "/Volumes/H3SSD/MiniMax-H3" \
+  --run-dir runs/computer-demo \
+  --output runs/computer-demo/output.mp4 \
+  --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
+  --width 640 --height 384 --seconds 5 --steps 16 --seed 21 \
+  --audio --memory-limit-gib 12.5 \
+  --i-understand-experimental
+```
+
+The downloader pins the upstream revision, file sizes, and SHA-256 hashes. It supports `.part`
+files, HTTP Range requests, retries, and resumable downloads. Repeat the same command after an
+interruption.
+
+Verify the completed model set:
+
+```bash
+.venv/bin/h3stream verify --model-dir models --audio --sha256
+```
+
+## Is ComfyUI required?
+
+No. MiniMax H3 Stream Mac is a standalone Python, MLX, and `ffmpeg` command-line application.
+ComfyUI, custom nodes, and a ComfyUI workflow are not required for installation, model download,
+generation, checkpoint recovery, audio decoding, or MP4 output.
+
+Installing ComfyUI does not make this command-line path faster. You may keep an existing ComfyUI
+installation on the same Mac, but this project does not load it or modify its configuration. A
+separate custom-node integration would be required to expose this runner inside the ComfyUI graph.
+
+## Generate a video
+
+The following command matches the verified configuration:
+
+```bash
+.venv/bin/h3stream generate \
+  --model-dir models \
+  --run-dir runs/computer-demo \
+  --output runs/computer-demo/output.mp4 \
+  --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
+  --width 640 \
+  --height 384 \
+  --seconds 5 \
+  --steps 16 \
+  --seed 21 \
+  --audio \
+  --memory-limit-gib 12.5 \
+  --i-understand-experimental
+```
+
+`--seconds 5` maps to 124 frames under the model's temporal structure, or approximately 5.17
+seconds at 24 fps. The run directory contains:
+
+- `state.json`: current phase and completed step count
+- `text_condition.npz`: cached prompt conditioning
+- `latents-step-XXXX.npz`: per-step recovery checkpoints
+- The final MP4
+
+After an interruption, run the exact same command to resume from the newest checkpoint. To start
+over, choose a new `--run-dir` or pass `--no-resume` explicitly.
+
+## Performance notes
+
+On the verified M4 16 GB system, each DiT step took approximately 2 minutes 54 seconds. The 16
+sampling steps took about 46 minutes; prompt encoding, initialization, video and audio decoding, and
+muxing brought a normal run to approximately 50–52 minutes.
+
+The low-memory design rereads the DiT core at every step. A 16-step run therefore requests roughly
+180 GB (about 168 GiB) of logical model reads. Reads are not SSD writes; the 16 recovery checkpoints
+written by one run total only about 50 MiB.
+
+## Known limitations
+
+- Apple Silicon and MLX only
+- The primary verified configuration is 640×384, 124 frames, and 16 steps
+- Visual quality, motion consistency, and audio content depend on the model, prompt, and seed
+- Global attention cannot generate unrelated tiles independently like a CNN scan
+- On a 16 GB Mac, close other memory-heavy applications and prevent sleep during generation
+- The model-license restrictions remain separate from this toolkit's MIT license
+
+## Development and testing
+
+```bash
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest
+```
+
+See [`VALIDATION.md`](VALIDATION.md) for measured validation, [`RELEASE_NOTES.md`](RELEASE_NOTES.md)
+for release details, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidelines.
+
+## Licenses
+
+The toolkit code is available under the [MIT License](LICENSE):
+
+```text
+Copyright (c) 2026 AI小风
+```
+
+`src/minimax_h3_mlx/` is derived from PipeNetwork's Apache-2.0 implementation. See
+[`PIPE_NETWORK_LICENSE`](PIPE_NETWORK_LICENSE) and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+MiniMax H3 weights and quantized derivatives remain governed by the MiniMax H3 Community License
+Agreement. See [`MINIMAX_H3_LICENSE`](MINIMAX_H3_LICENSE),
+[`MINIMAX_H3_NOTICE`](MINIMAX_H3_NOTICE), and
+[`MINIMAX_H3_QUANT_MODIFICATIONS.md`](MINIMAX_H3_QUANT_MODIFICATIONS.md).

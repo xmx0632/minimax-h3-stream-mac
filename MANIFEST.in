@@ -1,0 +1,14 @@
+include README.md
+include README.zh-CN.md
+include RELEASE_NOTES.md
+include RELEASE_NOTES.zh-CN.md
+include VALIDATION.md
+include VALIDATION.zh-CN.md
+include CONTRIBUTING.md
+include CONTRIBUTING.zh-CN.md
+include THIRD_PARTY_NOTICES.md
+include PIPE_NETWORK_LICENSE
+include MINIMAX_H3_LICENSE
+include MINIMAX_H3_NOTICE
+include MINIMAX_H3_QUANT_MODIFICATIONS.md
+recursive-include scripts *.command
