@@ -157,8 +157,8 @@ def _vision_tower_path(model_dir: str | Path) -> Path:
     path = Path(model_dir) / "vision_tower.safetensors"
     if not path.is_file():
         raise ModelSetError(
-            f"--first-frame needs the Qwen3-VL vision tower at {path}; "
-            "produce it read-only from the serving ComfyUI checkpoint with "
+            "keyframe/reference image conditioning needs the Qwen3-VL vision tower at "
+            f"{path}; produce it read-only from the serving ComfyUI checkpoint with "
             "scripts/extract_vision_tower.py"
         )
     return path
@@ -175,19 +175,21 @@ def _load_or_encode_text_i2v(
 ):
     """The FL2VA text phase: vision tower + M-RoPE + deepstack through the streamed encoder.
 
-    Returns ``(hidden, token_tags)``; the cache key folds in the first-frame image's bytes so a
+    Returns ``(hidden, token_tags)``; the cache key folds in every keyframe image's bytes so a
     swapped image at the same path cannot reuse a stale conditioning.
     """
     import mlx.core as mx
     from PIL import Image
 
     from .mlx_store import MLXTensorStore
-    from .mlx_vision_stream import encode_vision_request
+    from .mlx_vision_stream import MERGE_SIZE, PATCH_SIZE, encode_vision_request, smart_resize
 
+    image_paths = request.keyframe_images
     digest = hashlib.sha256(_prompt_digest(request).encode("utf-8"))
-    with open(request.first_frame, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 22), b""):
-            digest.update(chunk)
+    for image_path in image_paths:
+        with open(image_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 22), b""):
+                digest.update(chunk)
     digest = digest.hexdigest()
 
     cache = run_dir / "text_condition_i2v.npz"
@@ -199,21 +201,24 @@ def _load_or_encode_text_i2v(
                 mx.eval(hidden)
                 return hidden, tags
 
-    with Image.open(request.first_frame) as handle:
-        image = handle.convert("RGB")
-    from .mlx_vision_stream import MERGE_SIZE, PATCH_SIZE, smart_resize
+    images = []
+    for image_path in image_paths:
+        with Image.open(image_path) as handle:
+            images.append(handle.convert("RGB"))
 
-    h_bar, w_bar = smart_resize(image.height, image.width)
-    vision_tokens = (
-        (h_bar // (PATCH_SIZE * MERGE_SIZE)) * (w_bar // (PATCH_SIZE * MERGE_SIZE)) + 3
-    )  # merged pads plus the flanking start/end tokens
-    label_and_prompt = len(tokenize_prompt(paths["tokenizer"], "<Picture 1>: ")) + len(
-        tokenize_prompt(paths["tokenizer"], request.prompt)
-    )
+    vision_tokens = 0
+    for image in images:
+        h_bar, w_bar = smart_resize(image.height, image.width)
+        # merged pads plus the flanking start/end tokens
+        vision_tokens += (h_bar // (PATCH_SIZE * MERGE_SIZE)) * (w_bar // (PATCH_SIZE * MERGE_SIZE)) + 3
+    label_and_prompt = sum(
+        len(tokenize_prompt(paths["tokenizer"], f"<Picture {index + 1}>: "))
+        for index in range(len(images))
+    ) + len(tokenize_prompt(paths["tokenizer"], request.prompt))
     if vision_tokens + label_and_prompt > request.text_tokens_budget:
         raise ValueError(
-            f"first-frame request needs {vision_tokens + label_and_prompt} text-encoder tokens "
-            f"(vision block {vision_tokens}), over configured budget {request.text_tokens_budget}; "
+            f"keyframe request needs {vision_tokens + label_and_prompt} text-encoder tokens "
+            f"(vision blocks {vision_tokens}), over configured budget {request.text_tokens_budget}; "
             "raise --text-tokens"
         )
     hidden, tags = encode_vision_request(
@@ -221,7 +226,7 @@ def _load_or_encode_text_i2v(
         vision_tower_path,
         paths["tokenizer"],
         request.prompt,
-        [image],
+        images,
         cfg=TextConfig(),
         progress=progress,
         memory_limit_bytes=memory_limit_bytes,
@@ -407,9 +412,10 @@ def generate_experimental(
 
     state.advance(phase="text")
     save_state(state_path, state)
-    if request.first_frame:
-        if not Path(request.first_frame).is_file():
-            raise ModelSetError(f"first-frame image missing: {request.first_frame}")
+    if request.keyframe_images:
+        for image_path in request.keyframe_images:
+            if not Path(image_path).is_file():
+                raise ModelSetError(f"keyframe image missing: {image_path}")
         vision_tower_path = _vision_tower_path(model_dir)
         text_embeds, text_tags = _load_or_encode_text_i2v(
             paths,
@@ -419,7 +425,7 @@ def generate_experimental(
             memory_limit_bytes=limit,
             vision_tower_path=vision_tower_path,
         )
-        keyframe_anchors = ("first",)
+        keyframe_anchors = request.keyframe_anchors
     else:
         text_embeds = _load_or_encode_text(
             paths,
@@ -457,21 +463,23 @@ def generate_experimental(
         # comes off the request generator first, then video, then audio — the reference's draw
         # order, so a seed reproduces the same run.
         condition_rows = None
-        if request.first_frame:
+        if request.keyframe_images:
             from PIL import Image
 
             from .mlx_keyframe import encode_keyframe_rows
 
-            with Image.open(request.first_frame) as handle:
-                keyframe_image = handle.convert("RGB")
+            keyframe_images = []
+            for image_path in request.keyframe_images:
+                with Image.open(image_path) as handle:
+                    keyframe_images.append(handle.convert("RGB"))
             condition_rows = encode_keyframe_rows(
                 str(paths["video_vae"]),
-                [keyframe_image],
+                keyframe_images,
                 request.height,
                 request.width,
                 cfg.patch_size,
             )
-            del keyframe_image
+            del keyframe_images
 
         mx.random.seed(request.seed)
         if condition_rows is not None:

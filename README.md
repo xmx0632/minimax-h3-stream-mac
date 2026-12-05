@@ -203,6 +203,12 @@ seconds at 24 fps. The run directory contains:
 After an interruption, run the exact same command to resume from the newest checkpoint. To start
 over, choose a new `--run-dir` or pass `--no-resume` explicitly.
 
+### Keyframe image-to-video (FL2VA)
+
+`--first-frame` anchors one image at the video's start; adding `--last-frame` anchors a
+second image at the end (the first is stretched onto the canvas, the second cover-cropped
+onto it). Either flag works alone or together.
+
 ### First-frame image-to-video (FL2VA)
 
 Adding `--first-frame <image>` conditions the generation on that image's content (the model's

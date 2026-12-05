@@ -42,9 +42,10 @@ class H3Request:
     timesteps from ``max_raw_t`` down to a final-step-scaled end, pushed through the
     model's own shift for video and audio. ``dwd_decode`` predicts pixels with the DWD
     head at the last step instead of decoding through the video VAE -- requires an
-    AdaLN-pruned pi-H3 checkpoint via ``transformer_path``. ``first_frame`` names an
-    image file for FL2VA first-frame image-to-video conditioning; empty means plain
-    text-to-video.
+    AdaLN-pruned pi-H3 checkpoint via ``transformer_path``. ``first_frame`` /
+    ``last_frame`` name image files for FL2VA keyframe conditioning (anchored at the
+    video's first / last latent frame; the first is stretched onto the canvas, any
+    later one cover-cropped onto it); both empty means plain text-to-video.
     """
 
     prompt: str
@@ -66,6 +67,7 @@ class H3Request:
     dwd_decode: bool = False
     transformer_path: str = ""
     first_frame: str = ""
+    last_frame: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -106,6 +108,8 @@ class H3Request:
             raise ValueError("transformer_path must be a path string (empty for the pinned base)")
         if not isinstance(self.first_frame, str):
             raise ValueError("first_frame must be a path string (empty for text-to-video)")
+        if not isinstance(self.last_frame, str):
+            raise ValueError("last_frame must be a path string (empty for no end anchor)")
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":
@@ -140,9 +144,24 @@ class H3Request:
         return self.steps
 
     @property
+    def keyframe_images(self) -> tuple[str, ...]:
+        """FL2VA keyframe image paths in packed order (first anchor, then last)."""
+        return tuple(path for path in (self.first_frame, self.last_frame) if path)
+
+    @property
+    def keyframe_anchors(self) -> tuple[str, ...]:
+        """One anchor per keyframe, in packed order."""
+        anchors = []
+        if self.first_frame:
+            anchors.append("first")
+        if self.last_frame:
+            anchors.append("last")
+        return tuple(anchors)
+
+    @property
     def condition_video_rows(self) -> int:
-        """Packed rows an FL2VA first frame adds: one latent frame of 2x2 patches."""
-        return (self.height // 32) * (self.width // 32) if self.first_frame else 0
+        """Packed rows the FL2VA keyframes add: one latent frame of 2x2 patches each."""
+        return len(self.keyframe_anchors) * (self.height // 32) * (self.width // 32)
 
     @property
     def packed_tokens(self) -> int:

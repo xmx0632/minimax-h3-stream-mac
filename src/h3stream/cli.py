@@ -48,6 +48,7 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         dwd_decode=args.dwd,
         transformer_path=str(args.transformer) if args.transformer else "",
         first_frame=str(args.first_frame) if args.first_frame else "",
+        last_frame=str(args.last_frame) if args.last_frame else "",
     )
 
 
@@ -232,6 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--first-frame", type=Path, default=None,
                        help="首帧条件图（FL2VA 图生视频）；需要 models/vision_tower.safetensors，"
                             "先用 scripts/extract_vision_tower.py 提取")
+        p.add_argument("--last-frame", type=Path, default=None,
+                       help="尾帧条件图（与 --first-frame 组合成首尾帧锚定；可单独使用）")
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)

@@ -244,3 +244,29 @@ def test_encode_token_ids_vision_path_matches_inline_reference(tmp_path: Path):
         image_rows=image_rows,
     )
     assert float(mx.max(mx.abs(actual - expected)).item()) == 0.0
+
+
+def test_build_packed_sequence_first_last_anchors():
+    import mlx.core as mx
+
+    from minimax_h3_mlx.packing import _temporal_position_grid, _temporal_position_span, build_packed_sequence
+
+    text_tags = np.ones((11,), dtype=np.int64)
+    latent_h, latent_w, num_latent_frames, num_audio = 6, 10, 37, 200
+    layout = build_packed_sequence(
+        text_tags, num_latent_frames, latent_h, latent_w, num_audio, (1, 2, 2), ("first", "last")
+    )
+    rows_per_frame = (latent_h // 2) * (latent_w // 2)  # 30
+    assert layout.num_condition_video_rows == 2 * rows_per_frame
+    positions = np.array(layout.position_ids.astype(mx.float32))
+    first_lo = 11  # condition_start
+    last_lo = 11 + rows_per_frame
+    # the first anchor sits at the sequence's start-of-media rotary time
+    assert np.allclose(positions[first_lo : first_lo + rows_per_frame, 0], 11.0)
+    # the last anchor follows the reference's keyframe formula: total spanned time minus one
+    # nominal frame (5/3) -- see minimax_h3_mlx.packing's keyframe-anchor comment
+    expected_last = 11.0 + _temporal_position_span(num_latent_frames) - 5.0 / 3.0
+    assert np.allclose(positions[last_lo : last_lo + rows_per_frame, 0], expected_last, atol=1e-4)
+    assert expected_last > float(_temporal_position_grid(num_latent_frames, 11.0)[-1])
+    # condition rows carry the spatial grid; target rows follow after audio
+    assert layout.video_indices.shape[0] == 2 * rows_per_frame + num_latent_frames * rows_per_frame
