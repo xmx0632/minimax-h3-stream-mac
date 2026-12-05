@@ -53,6 +53,10 @@ def test_reference_images_validation_and_rows():
     assert as_dict["reference_images"] == ["a.png", "b.png"]  # JSON-round-trip safe
 
     with pytest.raises(ValueError):
+        H3Request(prompt="x", first_frame="a.png", reference_audios=("c.wav",))
+    auds = H3Request(prompt="x", reference_audios=("a.wav", "b.wav"))
+    assert auds.as_dict()["reference_audios"] == ["a.wav", "b.wav"]
+    with pytest.raises(ValueError):
         H3Request(prompt="x", first_frame="a.png", reference_images=("b.png",))
     with pytest.raises(ValueError):
         H3Request(prompt="x", reference_images=["a.png"])  # must be a tuple of strings

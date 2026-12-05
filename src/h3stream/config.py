@@ -69,6 +69,7 @@ class H3Request:
     transformer_path: str = ""
     first_frame: str = ""
     reference_images: tuple[str, ...] = ()
+    reference_audios: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -117,6 +118,14 @@ class H3Request:
             raise ValueError(
                 "reference_images (Ref2VA) cannot be combined with first_frame (FL2VA) yet"
             )
+        if not isinstance(self.reference_audios, tuple) or not all(
+            isinstance(item, str) for item in self.reference_audios
+        ):
+            raise ValueError("reference_audios must be a tuple of path strings")
+        if self.reference_audios and self.first_frame:
+            raise ValueError(
+                "reference_audios (Ref2VA) cannot be combined with first_frame (FL2VA) yet"
+            )
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":
@@ -164,6 +173,7 @@ class H3Request:
         # tuples serialize to JSON lists; normalize so a state.json round trip still compares
         # equal against a freshly built request on resume
         result["reference_images"] = list(self.reference_images)
+        result["reference_audios"] = list(self.reference_audios)
         result.update(
             duration_seconds=self.duration_seconds,
             video_latent_frames=self.video_latent_frames,

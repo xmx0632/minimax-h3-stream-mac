@@ -120,4 +120,99 @@ def encode_keyframe_rows(
     return result
 
 
-__all__ = ["encode_keyframe_rows", "video_encoder_lease"]
+@contextmanager
+def audio_encoder_lease(path: str, *, config: Any | None = None) -> Iterator[Any]:
+    """Load the audio VAE's encode side: ``encoder`` + ``pre_block`` + ``mean_proj``.
+
+    The MiniMax-H3 reference pipeline only ever decodes audio, so this lease exists for Ref2VA
+    reference audio. Conv-axis transposes mirror the decoder lease's rules.
+    """
+
+    import mlx.core as mx
+    from minimax_h3_mlx.audio_vae import AudioVAE, AudioVAEConfig
+
+    store = MLXTensorStore(path)
+    stats = store.load_group(("latents_mean", "latents_std"), evaluate=True)
+    try:
+        latents_mean = tuple(float(v) for v in np.array(stats["latents_mean"]).reshape(-1))
+        latents_std = tuple(float(v) for v in np.array(stats["latents_std"]).reshape(-1))
+    finally:
+        stats.clear()
+        del stats
+    if config is None:
+        config = AudioVAEConfig(latents_mean=latents_mean, latents_std=latents_std)
+    else:
+        config.latents_mean = latents_mean
+        config.latents_std = latents_std
+    model = AudioVAE(config)
+    names = tuple(
+        name
+        for name in store.index
+        if name.startswith(("encoder.", "pre_block.", "mean_proj."))
+    )
+    weights = store.load_group(names, evaluate=False)
+    try:
+        with mx.stream(mx.cpu):
+            for name, value in tuple(weights.items()):
+                if name.endswith(".weight") and value.ndim == 3:
+                    value = value.transpose(0, 2, 1)
+                    value = mx.contiguous(value)
+                    mx.eval(value)
+                    weights[name] = value
+                elif name.endswith(".alpha") and value.ndim == 3:
+                    value = mx.contiguous(value.transpose(0, 2, 1))
+                    mx.eval(value)
+                    weights[name] = value
+        mx.eval(*weights.values())
+        model.update(tree_unflatten(list(weights.items())))
+        yield model
+    finally:
+        del model
+        weights.clear()
+        del weights
+        gc.collect()
+        clear_mlx_cache()
+
+
+def load_reference_waveform(path: str, *, sample_rate: int = 32000) -> np.ndarray:
+    """Decode an audio file to stereo float32 in [-1, 1] at the audio VAE's rate."""
+    import subprocess
+
+    raw = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", path, "-ac", "2", "-ar", str(sample_rate),
+         "-f", "f32le", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    stereo = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2).T  # (2, samples)
+    return np.ascontiguousarray(stereo)
+
+
+def encode_reference_audio_rows(vae_path: str, waveform: np.ndarray) -> Any:
+    """Ref2VA reference audio -> packed, normalized, **clean** stereo rows.
+
+    The reference pins its rows at timestep 1.0 with no noise augmentation (the serving
+    implementation's ``audio_cond_noise_aug`` default), so unlike keyframes there is no posterior
+    sampling and no seeded draw anywhere on this path. Returns ``(2 * latents, 32)`` rows in the
+    channel-major order the packed layout expects.
+    """
+    import mlx.core as mx
+
+    with audio_encoder_lease(vae_path) as vae:
+        cfg = vae.config
+        sample = mx.array(waveform[:, None, :])  # (2, 1, samples): stereo as a batch of 2 mono items
+        mean, _logs = vae.encode(sample)  # (2, 32, T) posterior mean
+        latent = mean.astype(mx.float32)
+        latents_mean = mx.array(np.array(cfg.latents_mean, np.float32)).reshape(1, -1, 1)
+        latents_std = mx.array(np.array(cfg.latents_std, np.float32)).reshape(1, -1, 1)
+        normalized = (latent - latents_mean) / latents_std
+        # (2, 32, T) -> channel-major rows [ch0 t0..T-1, ch1 t0..T-1] of 32
+        rows = normalized.transpose(0, 2, 1).reshape(-1, cfg.latent_channels)
+        mx.eval(rows)
+        rows = mx.stop_gradient(rows)
+        mx.eval(rows)
+    return rows
+
+
+__all__ = ["audio_encoder_lease", "encode_keyframe_rows", "encode_reference_audio_rows",
+           "load_reference_waveform", "video_encoder_lease"]

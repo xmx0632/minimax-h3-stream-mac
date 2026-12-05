@@ -261,8 +261,8 @@ def _load_or_encode_text_refs(
 
     image_paths = request.reference_images
     digest = hashlib.sha256(_prompt_digest(request).encode("utf-8"))
-    for image_path in image_paths:
-        with open(image_path, "rb") as handle:
+    for media_path in (*image_paths, *request.reference_audios):
+        with open(media_path, "rb") as handle:
             for chunk in iter(lambda: handle.read(1 << 22), b""):
                 digest.update(chunk)
     digest = digest.hexdigest()
@@ -302,6 +302,7 @@ def _load_or_encode_text_refs(
         paths["tokenizer"],
         request.prompt,
         images,
+        audio_count=len(request.reference_audios),
         cfg=TextConfig(),
         progress=progress,
         memory_limit_bytes=memory_limit_bytes,
@@ -500,7 +501,7 @@ def generate_experimental(
             vision_tower_path=vision_tower_path,
         )
         keyframe_anchors = ("first",)
-    elif request.reference_images:
+    elif request.reference_images or request.reference_audios:
         for image_path in request.reference_images:
             if not Path(image_path).is_file():
                 raise ModelSetError(f"reference image missing: {image_path}")
@@ -528,6 +529,22 @@ def generate_experimental(
         keyframe_anchors = ()
 
     latent_height, latent_width = request.height // 16, request.width // 16
+    ref_audio_rows = None
+    if request.reference_audios:
+        from .mlx_keyframe import encode_reference_audio_rows, load_reference_waveform
+
+        pieces = []
+        for audio_path in request.reference_audios:
+            waveform = load_reference_waveform(audio_path)
+            pieces.append(encode_reference_audio_rows(str(paths["audio_vae"]), waveform))
+            del waveform
+        ref_audio_rows = mx.concatenate(pieces)
+        del pieces
+        mx.eval(ref_audio_rows)
+        ref_audio_rows = mx.stop_gradient(ref_audio_rows)
+        mx.eval(ref_audio_rows)
+        progress(f"Ref2VA 音频参考：{ref_audio_rows.shape[0] // AUDIO_CHANNELS} 个音频隐帧（干净条件行）")
+    ref_audio_latents = 0 if ref_audio_rows is None else ref_audio_rows.shape[0] // AUDIO_CHANNELS
     layout = build_packed_sequence(
         text_tags,
         request.video_latent_frames,
@@ -536,6 +553,7 @@ def generate_experimental(
         request.audio_latent_frames,
         cfg.patch_size,
         keyframe_anchors,
+        ref_audio_latents,
     )
     timestep_table, timestep_plan = _build_timestep_plan(
         layout, video_scheduler.timesteps, audio_scheduler.timesteps
@@ -589,6 +607,9 @@ def generate_experimental(
         audio_rows = mx.random.normal(
             (request.audio_latent_frames * AUDIO_CHANNELS, cfg.audio_latents_dim)
         ).astype(mx.float32)
+        if ref_audio_rows is not None:
+            audio_rows = mx.concatenate((ref_audio_rows, audio_rows))
+            del ref_audio_rows
         start_step = 0
     else:
         start_step, video_rows, audio_rows = restored
@@ -623,6 +644,7 @@ def generate_experimental(
         state.advance(phase="denoise")
         save_state(state_path, state)
         n_condition = layout.num_condition_video_rows
+        n_condition_audio = layout.num_condition_audio_rows
         for index in range(start_step, actual_steps):
             step_started = time.perf_counter()
             want_hidden = dwd_head is not None and index == actual_steps - 1
@@ -658,11 +680,21 @@ def generate_experimental(
                     float(video_scheduler.timesteps[index].item()),
                     video_rows,
                 )
-            audio_rows = audio_scheduler.step(
-                audio_pred[0].astype(mx.float32),
-                float(audio_scheduler.timesteps[index].item()),
-                audio_rows,
-            )
+            if n_condition_audio:
+                # Reference audio rows stay clean at t = 1.0 for the whole run: only the
+                # generated rows are ever written back, same re-imposition as keyframes.
+                stepped_audio = audio_scheduler.step(
+                    audio_pred[0, n_condition_audio:].astype(mx.float32),
+                    float(audio_scheduler.timesteps[index].item()),
+                    audio_rows[n_condition_audio:],
+                )
+                audio_rows = mx.concatenate((audio_rows[:n_condition_audio], stepped_audio))
+            else:
+                audio_rows = audio_scheduler.step(
+                    audio_pred[0].astype(mx.float32),
+                    float(audio_scheduler.timesteps[index].item()),
+                    audio_rows,
+                )
             mx.eval(video_rows, audio_rows)
             if want_hidden:
                 # Pixels come from the final hidden states of the video segment; the
@@ -714,7 +746,7 @@ def generate_experimental(
         state.advance(phase="audio_decode")
         save_state(state_path, state)
         audio, sample_rate = decode_audio_rows(
-            audio_rows,
+            audio_rows[n_condition_audio:],
             str(paths["audio_vae"]),
             num_audio_latents=request.audio_latent_frames,
         )
