@@ -115,8 +115,19 @@ minimax-h3-stream-mac/models/
 ├── vocab.json
 ├── LICENSE
 ├── NOTICE
-└── MODIFICATIONS.md
+├── MODIFICATIONS.md
+└── vision_tower.safetensors       1.2 GiB   （本地提取，见下）
 ```
+
+固定版本从
+[ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit)
+下载（修订 `9c92735`；`h3stream manifest --json` 列出每个文件的体积与 SHA-256）。唯一的例外是
+`vision_tower.safetensors`：发布的 `text_encoder.safetensors` 是纯文本子集、不含视觉权重，所以视觉塔
+用 `scripts/extract_vision_tower.py` 从现役 ComfyUI 环境的文本编码器
+（`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` 的 BF16 `visual.*` 子树，351 张量 / 1.19 GB）**只读**
+复制而来，提取产物的 SHA-256 为
+`91945f8babbee21d93edd24353396718e7486fc82d12662d55f10a73cf7504fb`。只有图像条件类参数
+（`--first-frame` / `--last-frame` / `--reference-image`）需要它。
 
 本地 `models/` 已被 Git 忽略，正常提交不会把这些模型上传到 GitHub。
 

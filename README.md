@@ -120,8 +120,20 @@ minimax-h3-stream-mac/models/
 ├── vocab.json
 ├── LICENSE
 ├── NOTICE
-└── MODIFICATIONS.md
+├── MODIFICATIONS.md
+└── vision_tower.safetensors       1.2 GiB   (local extraction, see below)
 ```
+
+The pinned set downloads from
+[ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit)
+(revision `9c92735`; `h3stream manifest --json` lists every file's size and SHA-256). The one
+exception is `vision_tower.safetensors`: the released `text_encoder.safetensors` is the
+text-only subset and carries no vision weights, so the tower is copied **read-only** from the
+serving ComfyUI environment's text encoder
+(`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, its BF16 `visual.*` subtree — 351 tensors,
+1.19 GB) with `scripts/extract_vision_tower.py`; the extracted file's SHA-256 is
+`91945f8babbee21d93edd24353396718e7486fc82d12662d55f10a73cf7504fb`. Only the image
+conditioning flags (`--first-frame` / `--last-frame` / `--reference-image`) need it.
 
 The local `models/` directory is ignored by Git and will never be included in a normal commit.
 
@@ -264,7 +276,11 @@ serving ComfyUI text-encoder checkpoint (BF16 `visual.*` subtree, ~1.2 GB):
 
 The vision block occupies roughly `(height / 32) * (width / 32) + 16` text-encoder tokens on
 top of the prompt, so raise `--text-tokens` accordingly (384 covers 640×384). The run directory
-additionally caches `text_condition_i2v.npz`, keyed on the prompt *and* the image bytes.
+additionally caches `text_condition_i2v.npz` (keyframes) or `text_condition_refs.npz`
+(references), keyed on the prompt *and* every conditioning file's bytes. The tower port can be
+cross-checked against a plain-torch reference any time: `scripts/verify_vision_reference.py`
+(writes the reference from the serving checkpoint, run inside the ComfyUI venv) followed by
+`scripts/compare_vision_port.py` (this venv; fp32 agreement is ~2e-5 relative).
 
 ## Performance notes
 
