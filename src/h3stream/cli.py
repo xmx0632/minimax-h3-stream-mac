@@ -39,6 +39,14 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         text_tokens_budget=args.text_tokens,
         query_chunk=args.query_chunk,
         decode_audio=args.audio,
+        lora=str(args.lora) if args.lora else "",
+        lora_strength=args.lora_strength,
+        schedule=args.schedule,
+        max_raw_t=args.max_raw_t,
+        min_raw_t=args.min_raw_t,
+        final_step_size_scale=args.final_step_size_scale,
+        dwd_decode=args.dwd,
+        transformer_path=str(args.transformer) if args.transformer else "",
     )
 
 
@@ -208,6 +216,18 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--text-tokens", type=int, default=256)
         p.add_argument("--query-chunk", type=int, default=256)
         p.add_argument("--audio", action="store_true")
+        p.add_argument("--lora", type=Path, default=None, help="LoRA 适配器 safetensors 路径；缺省不加载")
+        p.add_argument("--lora-strength", type=float, default=1.0, help="LoRA 强度倍率（适配器自身 scale 为 1.0）")
+        p.add_argument("--schedule", choices=("uniform", "piflow"), default="uniform",
+                       help="sigma 网格：uniform 为原版 linspace，piflow 为 pi-H3 少步数调度")
+        p.add_argument("--max-raw-t", type=float, default=0.93, help="pi-Flow 起始 raw t（2 步 pi-H3 推荐 0.93）")
+        p.add_argument("--min-raw-t", type=float, default=0.0, help="pi-Flow 终点 raw t 下限")
+        p.add_argument("--final-step-size-scale", type=float, default=0.6,
+                       help="pi-Flow 末步尺度系数（pi-H3 推荐 0.6）")
+        p.add_argument("--dwd", action="store_true",
+                       help="末步用 DWD 像素头直出画面，跳过视频 VAE 解码（需 pi-H3 剪枝基座）")
+        p.add_argument("--transformer", type=Path, default=None,
+                       help="替换基座检查点（如 pi-H3 剪枝版 pih3_transformer_mlx_q4.safetensors）")
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)

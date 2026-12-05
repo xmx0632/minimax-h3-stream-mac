@@ -170,14 +170,35 @@ def _build_timestep_plan(layout, video_timesteps, audio_timesteps):
     return mx.array(np.array(table, dtype=np.float32)), plan
 
 
-def _build_schedulers(steps: int):
+def _build_schedulers(steps: int, request: H3Request | None = None):
     from minimax_h3_mlx.scheduler import MiniMaxH3Scheduler
 
     video = MiniMaxH3Scheduler(shift=12.0)
     audio = MiniMaxH3Scheduler(shift=3.0)
-    # N requested integration intervals need N+1 sigma endpoints.
-    video.set_timesteps(steps + 1)
-    audio.set_timesteps(steps + 1)
+    if request is not None and request.schedule == "piflow":
+        # pi-Flow (pi-H3 / pi-Flow v2): raw t from max_raw_t down to a final-step-scaled
+        # end, each node pushed through the model's own shift for its stream. ComfyUI's
+        # get_piflow_schedule computes the video sigmas; audio follows its shift at the
+        # same raw nodes (ModelSamplingAV carries audio on the video grid).
+        import numpy as np
+
+        n = int(steps)
+        end = (request.max_raw_t - request.min_raw_t) * request.final_step_size_scale / (
+            n - 1 + request.final_step_size_scale
+        ) + request.min_raw_t
+        raw_t = np.linspace(request.max_raw_t, end, n, dtype=np.float32)
+
+        def shifted(shift: float) -> list[float]:
+            s = np.float32(shift)
+            values = (s * raw_t) / (np.float32(1.0) + np.float32(shift - 1.0) * raw_t)
+            return [float(v) for v in values.tolist()] + [0.0]
+
+        video.set_timesteps(sigmas=shifted(12.0))
+        audio.set_timesteps(sigmas=shifted(3.0))
+    else:
+        # N requested integration intervals need N+1 sigma endpoints.
+        video.set_timesteps(steps + 1)
+        audio.set_timesteps(steps + 1)
     if len(video.timesteps) != steps or len(audio.timesteps) != steps:
         raise RuntimeError("video/audio schedules did not preserve the requested step count")
     return video, audio
@@ -246,11 +267,42 @@ def generate_experimental(
         patchify_video_latents,
     )
 
+    if request.transformer_path:
+        override = Path(request.transformer_path)
+        if not override.is_file():
+            raise ModelSetError(f"transformer override missing: {override}")
+        if request.lora:
+            raise ModelSetError("the pi-H3 pruned checkpoint has its adapter merged offline; pass no --lora")
+        paths["transformer"] = override
+    from .mlx_store import MLXTensorStore
+
+    transformer_index = MLXTensorStore(paths["transformer"]).index
+    pruned = "adaln_t_table" in transformer_index
+    if request.dwd_decode and "dwd_norm_out.linear.weight" not in transformer_index:
+        raise ModelSetError("dwd_decode requested but the checkpoint carries no DWD head")
+
+    cfg = DiTConfig(pruned_adaln=pruned)
+    lora_adapters = None
+    if request.lora:
+        from .lora import audit_lora_adapters, load_lora_adapters, verify_lora_targets
+        from .mlx_store import MLXTensorStore
+
+        lora_path = Path(request.lora)
+        if not lora_path.is_file():
+            raise ModelSetError(f"LoRA adapter file missing: {lora_path}")
+        lora_adapters = load_lora_adapters(lora_path, strength=request.lora_strength)
+        verify_lora_targets(MLXTensorStore(paths["transformer"]).index, lora_adapters)
+        lora_summary = audit_lora_adapters(lora_adapters, cfg)
+        progress(
+            f"LoRA 就绪：{lora_path.name}，{lora_summary['total']} 个模块"
+            f"（strength {request.lora_strength}），目标与基座逐一核对通过"
+        )
+
     limit = int(memory_limit_gib * GIB)
     mx.set_memory_limit(limit)
     mx.set_cache_limit(256 * 1024**2)
 
-    video_scheduler, audio_scheduler = _build_schedulers(request.steps)
+    video_scheduler, audio_scheduler = _build_schedulers(request.steps, request)
     actual_steps = len(video_scheduler.timesteps)
 
     state_path = run_dir / "state.json"
@@ -282,7 +334,6 @@ def generate_experimental(
     text_token_count = text_embeds.shape[1]
     text_tags = np.ones((text_token_count,), dtype=np.int64)
 
-    cfg = DiTConfig()
     latent_height, latent_width = request.height // 16, request.width // 16
     layout = build_packed_sequence(
         text_tags,
@@ -314,17 +365,36 @@ def generate_experimental(
 
     state.advance(phase="adaln", completed_step=start_step)
     save_state(state_path, state)
+    dwd_frames = None
     with streamed_dit_lease(
         str(paths["transformer"]),
         cfg,
         query_chunk=request.query_chunk,
+        lora=lora_adapters,
     ) as dit:
         tables = dit.precompute_adaln(timestep_table, progress=layer_progress)
+
+        dwd_head = None
+        if request.dwd_decode:
+            from minimax_h3_mlx.dwd_head import head_from_store_weights
+
+            dwd_names = tuple(name for name in transformer_index if name.startswith("dwd_"))
+            if not dwd_names:
+                raise ModelSetError("dwd_decode requested but the checkpoint carries no dwd_ tensors")
+            dwd_weights = MLXTensorStore(paths["transformer"]).load_group(dwd_names, evaluate=True)
+            try:
+                dwd_head = head_from_store_weights(dwd_weights)
+            finally:
+                dwd_weights.clear()
+                del dwd_weights
+            progress(f"DWD head 已装载：{len(dwd_names)} 个张量")
+
         state.advance(phase="denoise")
         save_state(state_path, state)
         for index in range(start_step, actual_steps):
             step_started = time.perf_counter()
-            video_pred, audio_pred = dit(
+            want_hidden = dwd_head is not None and index == actual_steps - 1
+            result = dit(
                 video_rows[None].astype(mx.bfloat16),
                 audio_rows[None].astype(mx.bfloat16),
                 text_embeds.astype(mx.bfloat16),
@@ -338,7 +408,9 @@ def generate_experimental(
                 modulation_tables=tables,
                 progress=layer_progress,
                 memory_limit_bytes=limit,
+                return_hidden=want_hidden,
             )
+            video_pred, audio_pred = result[0], result[1]
             video_rows = video_scheduler.step(
                 video_pred[0].astype(mx.float32),
                 float(video_scheduler.timesteps[index].item()),
@@ -350,6 +422,22 @@ def generate_experimental(
                 audio_rows,
             )
             mx.eval(video_rows, audio_rows)
+            if want_hidden:
+                # Pixels come from the final hidden states of the video segment; the
+                # stepped latent is not decoded through the video VAE at all.
+                last_t = mx.array([float(video_scheduler.timesteps[index].item())], dtype=mx.float32)
+                temb = dit.timestep_embeddings(last_t)[0]
+                dwd_frames = dwd_head(
+                    result[2][0],
+                    temb,
+                    request.video_latent_frames,
+                    latent_height // 2,
+                    latent_width // 2,
+                )
+                mx.eval(dwd_frames)
+                dwd_frames = mx.stop_gradient(dwd_frames)
+                mx.eval(dwd_frames)
+                del result
             latent_path = _save_latents(run_dir, request, index + 1, video_rows, audio_rows)
             state.artifacts["latest_latents"] = str(latent_path)
             state.advance(completed_step=index + 1)
@@ -359,19 +447,24 @@ def generate_experimental(
                 f"active {mlx_memory().active_bytes / GIB:.2f} GiB"
             )
         del tables
+        del dwd_head
     del text_embeds
     clear_mlx_cache()
 
     state.advance(phase="video_decode")
     save_state(state_path, state)
-    frames = decode_video_rows(
-        video_rows,
-        str(paths["video_vae"]),
-        num_latent_frames=request.video_latent_frames,
-        latent_height=latent_height,
-        latent_width=latent_width,
-        patch_size=cfg.patch_size,
-    )
+    if dwd_frames is not None:
+        frames = (np.array(dwd_frames) * 255.0 + 0.5).astype(np.uint8)
+        progress(f"DWD 像素解码完成：{frames.shape[0]} 帧")
+    else:
+        frames = decode_video_rows(
+            video_rows,
+            str(paths["video_vae"]),
+            num_latent_frames=request.video_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            patch_size=cfg.patch_size,
+        )
     audio = None
     sample_rate = 32000
     if request.decode_audio:

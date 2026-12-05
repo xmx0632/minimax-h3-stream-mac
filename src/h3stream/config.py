@@ -37,6 +37,12 @@ class H3Request:
 
     Version 0.1 only plans text-to-video. Image/video reference conditioning is
     intentionally excluded because it adds a vision tower and more packed rows.
+
+    ``schedule="piflow"`` selects the pi-Flow (pi-H3 / pi-Flow v2) sigma grid: raw
+    timesteps from ``max_raw_t`` down to a final-step-scaled end, pushed through the
+    model's own shift for video and audio. ``dwd_decode`` predicts pixels with the DWD
+    head at the last step instead of decoding through the video VAE -- requires an
+    AdaLN-pruned pi-H3 checkpoint via ``transformer_path``.
     """
 
     prompt: str
@@ -49,6 +55,14 @@ class H3Request:
     text_tokens_budget: int = DEFAULT_TEXT_TOKENS
     query_chunk: int = 256
     decode_audio: bool = False
+    lora: str = ""
+    lora_strength: float = 1.0
+    schedule: str = "uniform"
+    max_raw_t: float = 0.93
+    min_raw_t: float = 0.0
+    final_step_size_scale: float = 0.6
+    dwd_decode: bool = False
+    transformer_path: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -69,6 +83,24 @@ class H3Request:
             raise ValueError("text_tokens_budget must be between 1 and 2048")
         if self.query_chunk not in (32, 64, 128, 256, 512):
             raise ValueError("query_chunk must be one of 32, 64, 128, 256, 512")
+        if not isinstance(self.lora, str):
+            raise ValueError("lora must be a path string (empty for no adapter)")
+        if not 0.0 < float(self.lora_strength) <= 2.0:
+            raise ValueError("lora_strength must be in (0, 2]")
+        if self.schedule not in ("uniform", "piflow"):
+            raise ValueError("schedule must be 'uniform' or 'piflow'")
+        if not 0.0 < float(self.max_raw_t) <= 1.0:
+            raise ValueError("max_raw_t must be in (0, 1]")
+        if not 0.0 <= float(self.min_raw_t) < float(self.max_raw_t):
+            raise ValueError("min_raw_t must be in [0, max_raw_t)")
+        if not 0.01 <= float(self.final_step_size_scale) <= 10.0:
+            raise ValueError("final_step_size_scale must be in [0.01, 10]")
+        if self.schedule == "piflow" and self.steps < 2:
+            raise ValueError("piflow schedule needs at least 2 steps")
+        if self.dwd_decode and self.schedule != "piflow":
+            raise ValueError("dwd_decode is a pi-Flow/pi-H3 path; set schedule='piflow'")
+        if not isinstance(self.transformer_path, str):
+            raise ValueError("transformer_path must be a path string (empty for the pinned base)")
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":

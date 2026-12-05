@@ -85,6 +85,31 @@ class TimestepEmbedder(nn.Module):
         return self.proj_out(nn.silu(self.proj_in(sinusoid)))
 
 
+class TimeTable(nn.Module):
+    """Pruned-checkpoint timestep conditioning: interpolated rows of ``adaln_t_table``.
+
+    The AdaLN-pruned checkpoints replace ``silu(time_embedder(t))`` with a 1025-entry table
+    of 8-dim curve coordinates, addressed by ``t`` (clamped to ``[0, 1]``) and linearly
+    interpolated between the two neighbouring rows. The projections downstream consume the
+    coordinates directly -- no silu (ComfyUI's curve form). Float32 throughout.
+    """
+
+    def __init__(self, config: DiTConfig):
+        super().__init__()
+        self.adaln_t_table = mx.zeros(
+            (config.time_table_size, config.adaln_rank), dtype=mx.float32
+        )
+
+    def __call__(self, timesteps: mx.array) -> mx.array:
+        table = self.adaln_t_table.astype(mx.float32)
+        rows = table.shape[0]
+        pos = mx.clip(timesteps.astype(mx.float32), 0.0, 1.0) * (rows - 1)
+        i0 = mx.minimum(mx.floor(pos).astype(mx.int32), rows - 2)
+        frac = (pos - i0.astype(mx.float32)).reshape(-1, 1)
+        lo, hi = table[i0], table[i0 + 1]
+        return lo * (1.0 - frac) + hi * frac
+
+
 class RotaryPosEmbed3D:
     """3-axis rotary embedding over the ``(t, h, w)`` coordinates of the packed sequence.
 
@@ -189,25 +214,27 @@ class FeedForward(nn.Module):
 class AdaLayerNormModulation(nn.Module):
     """Projects the shared timestep embedding into one block's six modulation parameters.
 
-    ``(num_timesteps, time_embed_dim)`` -> six tensors of shape
+    ``(num_timesteps, adaln_in_features)`` -> six tensors of shape
     ``(num_timesteps * MODALITY_NUM, hidden_size)`` in
     ``shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp`` order. Row layout is
     ``[t0_mod0, t0_mod1, t0_mod2, t1_mod0, ...]``, which
     ``timestep_indices * MODALITY_NUM + token_tags`` addresses.
 
     One projection is shared by ``norm1`` and ``norm2`` and by the three modalities, so it cannot
-    be folded into either norm.
+    be folded into either norm. The unpruned model activates with silu; the pruned (curve)
+    checkpoints feed the table coordinates straight in.
     """
 
     def __init__(self, config: DiTConfig):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.linear = nn.Linear(config.time_embed_dim, config.adaln_out_features, bias=True)
+        self.pruned_adaln = config.pruned_adaln
+        self.linear = nn.Linear(config.adaln_in_features, config.adaln_out_features, bias=True)
 
     def __call__(self, temb: mx.array) -> tuple[mx.array, ...]:
         # Activate at `temb`'s own (float32) precision, cast to the projection's dtype after.
-        h = nn.silu(temb).astype(param_dtype(self.linear))
-        h = self.linear(h).reshape(-1, 6 * self.hidden_size)
+        h = temb if self.pruned_adaln else nn.silu(temb)
+        h = self.linear(h.astype(param_dtype(self.linear))).reshape(-1, 6 * self.hidden_size)
         return tuple(h[..., i * self.hidden_size : (i + 1) * self.hidden_size] for i in range(6))
 
 
@@ -216,7 +243,7 @@ class AdaLayerNormModulationOut(nn.Module):
 
     def __init__(self, config: DiTConfig):
         super().__init__()
-        self.linear = nn.Linear(config.time_embed_dim, config.final_adaln_out_features, bias=True)
+        self.linear = nn.Linear(config.adaln_in_features, config.final_adaln_out_features, bias=True)
 
 
 class FinalLayer(nn.Module):
@@ -233,9 +260,11 @@ class FinalLayer(nn.Module):
         self.video_out = nn.Linear(config.hidden_size, config.video_patch_dim, bias=True)
         self.audio_out = nn.Linear(config.hidden_size, config.audio_latents_dim, bias=True)
         self.hidden_size = config.hidden_size
+        self.pruned_adaln = config.pruned_adaln
 
     def norm_out(self, x: mx.array, temb: mx.array, timestep_indices: mx.array) -> mx.array:
-        h = self.adaln_proj.linear(nn.silu(temb).astype(param_dtype(self.adaln_proj.linear)))
+        h = temb if self.pruned_adaln else nn.silu(temb)
+        h = self.adaln_proj.linear(h.astype(param_dtype(self.adaln_proj.linear)))
         shift, scale = h[..., : self.hidden_size], h[..., self.hidden_size :]
         x = self.norm(x)
         return x * (1.0 + scale[timestep_indices]) + shift[timestep_indices]
@@ -314,8 +343,12 @@ class MiniMaxH3DiT(nn.Module):
         self.audio_patch_proj = nn.Linear(config.audio_latents_dim, config.hidden_size, bias=True)
         self.condition_proj = nn.Linear(config.text_dim, config.hidden_size, bias=True)
 
-        # 2. Timestep embedding, shared by every AdaLN projection.
-        self.time_embedder = TimestepEmbedder(config)
+        # 2. Timestep embedding, shared by every AdaLN projection. The pruned checkpoints
+        #    replace the MLP with the precomputed coordinate table.
+        if config.pruned_adaln:
+            self.time_embedder = TimeTable(config)
+        else:
+            self.time_embedder = TimestepEmbedder(config)
 
         # 3. Text stream refiner.
         self.token_refiner = TokenRefiner(config)
@@ -388,7 +421,10 @@ class MiniMaxH3DiT(nn.Module):
         x[:, audio_indices] = audio_embeds.astype(text.dtype)
 
         # 2. One timestep embedding per distinct noise level, shared by all AdaLN projections.
-        temb = self.time_embedder(timestep_embedding(timestep, self.config.timestep_input_dim))
+        if self.config.pruned_adaln:
+            temb = self.time_embedder(timestep)
+        else:
+            temb = self.time_embedder(timestep_embedding(timestep, self.config.timestep_input_dim))
 
         # 3. Row -> AdaLN table row. `maximum(tags, 0)` mirrors the reference clamp: padding rows
         #    carry tag -1 and must not index backwards. They never reach the outputs.

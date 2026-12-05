@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import gc
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 
 from .mlx_store import MLXTensorStore, MLXWeightError, clear_mlx_cache
 
@@ -90,10 +90,12 @@ def make_quantized_transformer_block(
     if query_chunk is not None:
         block.attn = _make_chunked_attention(config, query_chunk)
 
+    pruned = bool(getattr(config, "pruned_adaln", False))
+
     def predicate(path: str, module: Any):
         if not isinstance(module, nn.Linear):
             return False
-        if path.endswith(CORE_SUFFIXES) or path.endswith("adaln_proj.linear"):
+        if path.endswith(CORE_SUFFIXES) or (path.endswith("adaln_proj.linear") and not pruned):
             return {"group_size": group_size, "bits": bits, "mode": "affine"}
         return False
 
@@ -121,11 +123,14 @@ def transformer_block_lease(
     group_size: int = 64,
     include_adaln: bool = False,
     query_chunk: int | None = None,
+    lora: Mapping[str, Any] | None = None,
 ) -> Iterator[Any]:
     """Materialize exactly one H3 block and release it at context exit.
 
     ``include_adaln=False`` is the denoising path: AdaLN is precomputed in a
     separate one-time pass, so those large weights must not be read per step.
+    ``lora`` (full-model-path adapter map, see :mod:`h3stream.lora`) wraps the
+    block's core projections with their side branches after the base loads.
     """
 
     from mlx.utils import tree_unflatten
@@ -145,6 +150,10 @@ def transformer_block_lease(
     weights = store.load_group(names, strip_prefix=prefix, evaluate=True)
     try:
         block.update(tree_unflatten(list(weights.items())))
+        if lora:
+            from .lora import attach_lora
+
+            attach_lora(block, lora, prefix=prefix)
         yield block
     finally:
         del block

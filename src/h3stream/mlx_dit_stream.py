@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import gc
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from mlx.utils import tree_unflatten
 
@@ -42,6 +42,11 @@ def _make_adaln_shell(config: Any, *, bits: int, group_size: int):
 
     shell = AdaLNShell()
 
+    if config.pruned_adaln:
+        # The pruned AdaLN projection is 8-wide and dense; group-64 quantization of an
+        # 8-column matrix has no whole group to encode.
+        return shell
+
     def predicate(path: str, module: Any):
         if isinstance(module, nn.Linear) and path.endswith("adaln_proj.linear"):
             return {"group_size": group_size, "bits": bits, "mode": "affine"}
@@ -65,12 +70,17 @@ def adaln_lease(
     *,
     bits: int = 4,
     group_size: int = 64,
+    lora: Mapping[str, Any] | None = None,
 ) -> Iterator[Any]:
     prefix = f"blocks.{layer}."
     block = _make_adaln_shell(config, bits=bits, group_size=group_size)
     weights = store.load_group(_adaln_names(store, layer), strip_prefix=prefix, evaluate=True)
     try:
         block.update(tree_unflatten(list(weights.items())))
+        if lora:
+            from .lora import attach_lora
+
+            attach_lora(block, lora, prefix=prefix)
         yield block.adaln_proj
     finally:
         del block
@@ -89,6 +99,7 @@ def precompute_adaln(
     bits: int = 4,
     group_size: int = 64,
     progress: Progress | None = None,
+    lora: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[Any, ...], ...]:
     """Stream each AdaLN projection once and retain only its small output table."""
 
@@ -96,7 +107,9 @@ def precompute_adaln(
     count = config.num_layers if num_layers is None else num_layers
     tables: list[tuple[Any, ...]] = []
     for layer in range(count):
-        with adaln_lease(store, layer, config, bits=bits, group_size=group_size) as projection:
+        with adaln_lease(
+            store, layer, config, bits=bits, group_size=group_size, lora=lora
+        ) as projection:
             table = tuple(mx.stop_gradient(value) for value in projection(timestep_embeddings))
             mx.eval(*table)
         tables.append(table)
@@ -119,6 +132,7 @@ def run_streamed_blocks(
     query_chunk: int | None = None,
     progress: Progress | None = None,
     memory_limit_bytes: int | None = None,
+    lora: Mapping[str, Any] | None = None,
 ) -> Any:
     """Run one full H3 denoising stack with one materialized block at a time."""
 
@@ -135,6 +149,7 @@ def run_streamed_blocks(
             group_size=group_size,
             include_adaln=False,
             query_chunk=query_chunk,
+            lora=lora,
         ) as block:
             hidden = block(hidden, tuple(modulation_tables[layer]), adaln_indices, rotary, mask)
             mx.eval(hidden)

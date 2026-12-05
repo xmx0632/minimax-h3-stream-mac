@@ -28,6 +28,11 @@ class DiTConfig:
 
     Note ``num_attention_heads * attention_head_dim`` (7168) is *larger* than ``hidden_size``
     (5376); the attention inner dimension is deliberately wider than the residual stream.
+
+    ``pruned_adaln`` describes the AdaLN-pruned checkpoints (multimodalart/MiniMax-H3-Pruned
+    and the Comfy-Org int8 repack): the timestep MLP is replaced by a 1025-entry coordinate
+    table and every ``adaln_proj`` takes an 8-wide input with **no** silu (ComfyUI's curve
+    form, ``apply_silu=False``). The table is addressed by ``t = 1 - sigma``.
     """
 
     hidden_size: int = 5376
@@ -50,10 +55,19 @@ class DiTConfig:
     norm_eps: float = 1e-5
     qk_norm_eps: float = 1e-5
     final_norm_eps: float = 1e-5
+    pruned_adaln: bool = False
+    time_table_size: int = 1025
+    adaln_rank: int = 8
 
     @property
     def inner_dim(self) -> int:
         return self.num_attention_heads * self.attention_head_dim
+
+    @property
+    def adaln_in_features(self) -> int:
+        """Input width of every ``adaln_proj.linear``."""
+
+        return self.adaln_rank if self.pruned_adaln else self.time_embed_dim
 
     @property
     def video_patch_dim(self) -> int:
