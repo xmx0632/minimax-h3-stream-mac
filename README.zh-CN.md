@@ -195,6 +195,47 @@ minimax-h3-stream-mac/models/
 命令意外停止后，以完全相同的参数重新运行即可从最新检查点恢复。若想强制从头开始，使用
 新的 `--run-dir`，或显式加入 `--no-resume`。
 
+## 图像与音频条件（FL2VA 关键帧 / Ref2VA 参考）
+
+四个条件 flag（都不传即纯文生视频，输出与改造前逐字节一致）：
+
+| 参数 | 模式 | 语义 |
+|---|---|---|
+| `--first-frame <图>` | FL2VA | 首帧锚定：拉伸铺画布，隐向量以 t=0.999 锚在第 0 隐帧 |
+| `--last-frame <图>` | FL2VA | 尾帧锚定：与 `--first-frame` 组合（也可单用），按画布 cover-crop |
+| `--reference-image <图>`（可重复） | Ref2VA | 内容参考图：走视觉塔进文本序列（`<Picture i>: ` 视觉块），**不加锚点行、不当视频帧**，只锁主体/风格 |
+| `--reference-audio <音频>`（可重复） | Ref2VA | 音频参考：文本侧 `<Audio j>: ` 标签 + 干净立体声条件行（t=1.0）排在目标音频前 |
+
+参考类（`--reference-*`）与关键帧类（`--first-frame`/`--last-frame`）暂互斥。
+
+所有图像条件需要先提取视觉塔（从现役 ComfyUI 文本编码器只读复制 BF16 `visual.*` 子树，约 1.2 GB）：
+
+```bash
+.venv/bin/python scripts/extract_vision_tower.py \
+  --source /path/to/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  --output models/vision_tower.safetensors
+```
+
+示例（首尾帧 + 2 步 pi-H3 DWD + 音频）：
+
+```bash
+.venv/bin/h3stream generate \
+  --model-dir models \
+  --run-dir runs/firstlast-demo \
+  --output runs/firstlast-demo/output.mp4 \
+  --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
+  --first-frame first.png --last-frame last.png \
+  --width 640 --height 384 --seconds 5 --steps 2 --seed 21 \
+  --text-tokens 640 \
+  --schedule piflow --dwd --transformer models/pih3_transformer_mlx_q4.safetensors \
+  --audio \
+  --i-understand-experimental
+```
+
+**token 预算**：每个视觉块约占 `(高/32) × (宽/32) + 16` 个文本编码 token（640×384 单图约 260，双图约 520），记得抬高 `--text-tokens`。I2V/参考运行分别缓存 `text_condition_i2v.npz` / `text_condition_refs.npz`，键值包含提示词**和**全部条件文件的字节。
+
+**交叉验证脚本**：`scripts/verify_vision_reference.py`（ComfyUI venv 里跑 torch 参考）+ `scripts/compare_vision_port.py`（本 venv 对拍视觉塔，fp32 相对误差 ~2e-5）。
+
 ## 性能说明
 
 在上述 M4 16GB 实测中，每个 DiT step 约需 2 分 54 秒，16 步推理约 46 分钟；提示词编码、
