@@ -44,7 +44,9 @@ class H3Request:
     head at the last step instead of decoding through the video VAE -- requires an
     AdaLN-pruned pi-H3 checkpoint via ``transformer_path``. ``first_frame`` names an
     image file for FL2VA first-frame image-to-video conditioning; empty means plain
-    text-to-video.
+    text-to-video. ``reference_images`` carries Ref2VA content references: images that
+    condition the generation through the vision tower only -- they set subject and style,
+    but never become frames of the video and add no packed anchor rows.
     """
 
     prompt: str
@@ -66,6 +68,7 @@ class H3Request:
     dwd_decode: bool = False
     transformer_path: str = ""
     first_frame: str = ""
+    reference_images: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -106,6 +109,14 @@ class H3Request:
             raise ValueError("transformer_path must be a path string (empty for the pinned base)")
         if not isinstance(self.first_frame, str):
             raise ValueError("first_frame must be a path string (empty for text-to-video)")
+        if not isinstance(self.reference_images, tuple) or not all(
+            isinstance(item, str) for item in self.reference_images
+        ):
+            raise ValueError("reference_images must be a tuple of path strings")
+        if self.reference_images and self.first_frame:
+            raise ValueError(
+                "reference_images (Ref2VA) cannot be combined with first_frame (FL2VA) yet"
+            )
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":
@@ -150,6 +161,9 @@ class H3Request:
 
     def as_dict(self) -> dict[str, object]:
         result = asdict(self)
+        # tuples serialize to JSON lists; normalize so a state.json round trip still compares
+        # equal against a freshly built request on resume
+        result["reference_images"] = list(self.reference_images)
         result.update(
             duration_seconds=self.duration_seconds,
             video_latent_frames=self.video_latent_frames,

@@ -157,7 +157,8 @@ def _vision_tower_path(model_dir: str | Path) -> Path:
     path = Path(model_dir) / "vision_tower.safetensors"
     if not path.is_file():
         raise ModelSetError(
-            f"--first-frame needs the Qwen3-VL vision tower at {path}; "
+            "--first-frame/--reference-image conditioning needs the Qwen3-VL vision tower at "
+            f"{path}; "
             "produce it read-only from the serving ComfyUI checkpoint with "
             "scripts/extract_vision_tower.py"
         )
@@ -222,6 +223,85 @@ def _load_or_encode_text_i2v(
         paths["tokenizer"],
         request.prompt,
         [image],
+        cfg=TextConfig(),
+        progress=progress,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    mx.eval(hidden)
+    _atomic_npz(
+        cache,
+        request_sha256=np.array(digest),
+        hidden=np.array(hidden.astype(mx.float32)),
+        token_tags=np.array(tags, dtype=np.int64),
+    )
+    return hidden, tags
+
+
+def _load_or_encode_text_refs(
+    paths: dict[str, Path],
+    request: H3Request,
+    run_dir: Path,
+    progress,
+    *,
+    memory_limit_bytes: int,
+    vision_tower_path: Path,
+):
+    """The Ref2VA text phase: reference images through the vision tower, no anchor rows.
+
+    Same streamed encoder path as FL2VA (vision blocks + M-RoPE + deepstack), but the request
+    carries no keyframes: the references only shape the conditioning, so the packed sequence
+    stays text + audio + video and nothing is pinned in the denoise loop. The cache key folds
+    in every reference image's bytes.
+    """
+    import mlx.core as mx
+    from PIL import Image
+
+    from .mlx_store import MLXTensorStore
+    from .mlx_vision_stream import MERGE_SIZE, PATCH_SIZE, encode_vision_request, smart_resize
+
+    image_paths = request.reference_images
+    digest = hashlib.sha256(_prompt_digest(request).encode("utf-8"))
+    for image_path in image_paths:
+        with open(image_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 22), b""):
+                digest.update(chunk)
+    digest = digest.hexdigest()
+
+    cache = run_dir / "text_condition_refs.npz"
+    if cache.exists():
+        with np.load(cache, allow_pickle=False) as data:
+            if str(data["request_sha256"].item()) == digest:
+                hidden = mx.array(data["hidden"].astype(np.float32)).astype(mx.bfloat16)
+                tags = np.array(data["token_tags"])
+                mx.eval(hidden)
+                return hidden, tags
+
+    images = []
+    for image_path in image_paths:
+        with Image.open(image_path) as handle:
+            images.append(handle.convert("RGB"))
+
+    vision_tokens = 0
+    for image in images:
+        h_bar, w_bar = smart_resize(image.height, image.width)
+        # merged pads plus the flanking start/end tokens
+        vision_tokens += (h_bar // (PATCH_SIZE * MERGE_SIZE)) * (w_bar // (PATCH_SIZE * MERGE_SIZE)) + 3
+    label_and_prompt = sum(
+        len(tokenize_prompt(paths["tokenizer"], f"<Picture {index + 1}>: "))
+        for index in range(len(images))
+    ) + len(tokenize_prompt(paths["tokenizer"], request.prompt))
+    if vision_tokens + label_and_prompt > request.text_tokens_budget:
+        raise ValueError(
+            f"reference-image request needs {vision_tokens + label_and_prompt} text-encoder tokens "
+            f"(vision blocks {vision_tokens}), over configured budget {request.text_tokens_budget}; "
+            "raise --text-tokens"
+        )
+    hidden, tags = encode_vision_request(
+        MLXTensorStore(paths["text_encoder"]),
+        vision_tower_path,
+        paths["tokenizer"],
+        request.prompt,
+        images,
         cfg=TextConfig(),
         progress=progress,
         memory_limit_bytes=memory_limit_bytes,
@@ -420,6 +500,21 @@ def generate_experimental(
             vision_tower_path=vision_tower_path,
         )
         keyframe_anchors = ("first",)
+    elif request.reference_images:
+        for image_path in request.reference_images:
+            if not Path(image_path).is_file():
+                raise ModelSetError(f"reference image missing: {image_path}")
+        vision_tower_path = _vision_tower_path(model_dir)
+        text_embeds, text_tags = _load_or_encode_text_refs(
+            paths,
+            request,
+            run_dir,
+            layer_progress,
+            memory_limit_bytes=limit,
+            vision_tower_path=vision_tower_path,
+        )
+        progress(f"Ref2VA 参考图：{len(request.reference_images)} 张，无锚点行")
+        keyframe_anchors = ()
     else:
         text_embeds = _load_or_encode_text(
             paths,

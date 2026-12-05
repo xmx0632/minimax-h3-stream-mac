@@ -48,6 +48,7 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         dwd_decode=args.dwd,
         transformer_path=str(args.transformer) if args.transformer else "",
         first_frame=str(args.first_frame) if args.first_frame else "",
+        reference_images=tuple(str(path) for path in args.reference_image) if args.reference_image else (),
     )
 
 
@@ -232,6 +233,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--first-frame", type=Path, default=None,
                        help="首帧条件图（FL2VA 图生视频）；需要 models/vision_tower.safetensors，"
                             "先用 scripts/extract_vision_tower.py 提取")
+        p.add_argument("--reference-image", type=Path, action="append", default=None,
+                       help="Ref2VA 内容参考图，可重复传入多张；只经视觉塔约束主体/风格，"
+                            "不作为视频帧、不加锚点行；需要 models/vision_tower.safetensors")
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)

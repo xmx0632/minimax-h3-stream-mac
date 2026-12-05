@@ -203,6 +203,15 @@ seconds at 24 fps. The run directory contains:
 After an interruption, run the exact same command to resume from the newest checkpoint. To start
 over, choose a new `--run-dir` or pass `--no-resume` explicitly.
 
+### Reference images (Ref2VA)
+
+`--reference-image <path>` (repeatable) conditions the generation on content references:
+each image goes through the Qwen3-VL vision tower and enters the text sequence as a
+`"<Picture i>: "` vision block, exactly like a keyframe, but **no** packed anchor rows and no
+keyframe latents follow — the references shape subject and style only, never a frame of the
+video. The denoise loop is therefore identical to plain T2V. Combining reference images with
+`--first-frame` is rejected for now.
+
 ### First-frame image-to-video (FL2VA)
 
 Adding `--first-frame <image>` conditions the generation on that image's content (the model's
