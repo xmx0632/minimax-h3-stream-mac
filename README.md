@@ -135,6 +135,12 @@ serving ComfyUI environment's text encoder
 `91945f8babbee21d93edd24353396718e7486fc82d12662d55f10a73cf7504fb`. Only the image
 conditioning flags (`--first-frame` / `--last-frame` / `--reference-image`) need it.
 
+`models/pih3_ref2va_mlx_q4.safetensors` (12.65 GB, SHA-256
+`e61da410f6267ebd6f0cd318826d16f2f4684d616edb8de81ce3eea4e6ef2cd7`) is likewise a local
+conversion, not a download: `scripts/convert_pih3_pruned.py` merges the serving environment's
+Ref2VA pruned base (`minimax_h3_ref2va_pruned_int8_convrot.safetensors`, read-only) with the
+pi-H3 2-step DWD adapter, exactly as for the FL2VA base.
+
 The local `models/` directory is ignored by Git and will never be included in a normal commit.
 
 To keep the 37.6 GiB model set on an external SSD, use an absolute path instead:
@@ -225,11 +231,19 @@ motion between them.
 
 ### Reference images (Ref2VA)
 
-`--reference-image <path>` (repeatable) conditions the generation on content references:
-each image goes through the Qwen3-VL vision tower and enters the text sequence as a
-`"<Picture i>: "` vision block, exactly like a keyframe, but **no** packed anchor rows and no
-keyframe latents follow — the references shape subject and style only, never a frame of the
-video. The denoise loop is therefore identical to plain T2V.
+`--reference-image <path>` (repeatable) conditions the generation on content references through
+**both** trained paths: each image goes through the Qwen3-VL vision tower into the text
+sequence as a `"<Picture i>: "` vision block, **and** its VAE latent packs as extra condition
+rows (`ref_img`) on the reference's own aspect-normalized grid, noised to `t = 0.999` and
+pinned there for every step. The references shape subject and style; they never become frames
+of the video and the target rows are never overwritten.
+
+For the trained-for-references behaviour point `--transformer` at the converted Ref2VA
+partition base (see below) — the production-validated combination is that base plus the
+pi-H3 2-step DWD adapter. For character work the reference prompt convention is the
+six-segment structure (subject_definitions → summary → retention_analysis →
+detailed_description → overall_soundscape → non_diegetic_music) with dialogue as
+`<d>[Chinese] line.</d>`; any plain prompt also works.
 
 ### Reference audio (Ref2VA)
 

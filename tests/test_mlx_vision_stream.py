@@ -313,3 +313,31 @@ def test_build_packed_sequence_reference_audio():
     again = build_packed_sequence(text_tags, 37, 24, 40, 200, (1, 2, 2), (), 0)
     assert np.array_equal(np.array(plain.position_ids), np.array(again.position_ids))
     assert plain.sequence_length == again.sequence_length
+
+
+def test_build_packed_sequence_reference_image_rows():
+    from minimax_h3_mlx.packing import build_packed_sequence, build_row_timesteps
+
+    text_tags = np.ones((11,), dtype=np.int64)
+    layout = build_packed_sequence(
+        text_tags, 37, 24, 40, 200, (1, 2, 2), (), ref_audio_latents=50,
+        ref_image_grids=((12, 30),),
+    )
+    ref_rows = (12 // 2) * (30 // 2)
+    assert layout.num_condition_video_rows == ref_rows  # ref rows count as video conditions
+    assert layout.sequence_length == 11 + ref_rows + 100 + 400 + 37 * 240
+
+    distinct, inverse = build_row_timesteps(layout, 0.5, 0.3, 0.999, 1.0)
+    rows_t = np.array(distinct)[np.array(inverse)]
+    v_idx = np.array(layout.video_indices.tolist())
+    a_idx = np.array(layout.audio_indices.tolist())
+    assert (rows_t[v_idx[:ref_rows]] == 0.999).all()  # ref image rows pinned at the aug level
+    pos = np.array(layout.position_ids)
+    assert (pos[v_idx[:ref_rows], 0] == 11.0).all()  # image sits at the cursor
+    assert pos[a_idx[0], 0] == 12.0  # audio starts after the image's span
+    assert pos[a_idx[100], 0] == 62.0  # target audio after the audio reference
+    assert pos[v_idx[ref_rows], 0] == 62.0  # target video at the shifted origin
+
+    plain = build_packed_sequence(text_tags, 37, 24, 40, 200, (1, 2, 2), ())
+    again = build_packed_sequence(text_tags, 37, 24, 40, 200, (1, 2, 2), (), 0, ())
+    assert np.array_equal(np.array(plain.position_ids), np.array(again.position_ids))

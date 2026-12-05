@@ -258,8 +258,9 @@ def build_packed_sequence(
     patch_size: tuple[int, int, int],
     keyframe_anchors: tuple[str, ...] = (),
     ref_audio_latents: int = 0,
+    ref_image_grids: tuple[tuple[int, int], ...] = (),
 ) -> PackedSequence:
-    """Build the ``[text | keyframe conds | ref audio | target audio | target video]`` layout.
+    """Build the ``[text | conds | ref images | ref audio | target audio | target video]`` layout.
 
     Args:
         text_token_tags: modality tag of every text row. Text is tagged ``1``, except the rows of a
@@ -269,22 +270,32 @@ def build_packed_sequence(
         ref_audio_latents: Ref2VA reference-audio latent frames. Each contributes two clean stereo
             rows packed ahead of the target audio, pinned at timestep 1.0, and advances the whole
             target timeline by one rotary unit per latent.
+        ref_image_grids: Ref2VA reference-image latent grids ``(latent_h, latent_w)`` per image,
+            in request order ahead of the reference audio. Each contributes one latent frame of
+            rows on its **own** aspect-normalized spatial grid at timestep 0.999, and advances
+            the target timeline by one rotary unit.
     """
     _, ph, pw = patch_size
     text_tags = np.asarray(text_token_tags, dtype=np.int64)
     rows_per_frame = (latent_height // ph) * (latent_width // pw)
     num_text = int(text_tags.shape[0])
     num_condition_rows = len(keyframe_anchors) * rows_per_frame
+    ref_row_counts = [(_rh // ph) * (_rw // pw) for _rh, _rw in ref_image_grids]
+    num_ref_image_rows = sum(ref_row_counts)
     num_ref_audio_rows = int(ref_audio_latents) * AUDIO_CHANNELS
     num_audio_rows = num_audio_latents * AUDIO_CHANNELS
     num_video_rows = num_latent_frames * rows_per_frame
-    seq_len = num_text + num_condition_rows + num_ref_audio_rows + num_audio_rows + num_video_rows
+    seq_len = (
+        num_text + num_condition_rows + num_ref_image_rows + num_ref_audio_rows
+        + num_audio_rows + num_video_rows
+    )
 
     condition_start = num_text
-    audio_start = condition_start + num_condition_rows
+    ref_image_start = condition_start + num_condition_rows
+    audio_start = ref_image_start + num_ref_image_rows
     video_start = audio_start + num_ref_audio_rows + num_audio_rows
     # the target streams' rotary origin sits after the reference blocks' spans
-    origin = float(num_text) + float(ref_audio_latents)
+    origin = float(num_text + len(ref_image_grids) + ref_audio_latents)
 
     # 1. The (t, h, w) grid. Text rows sit on the time axis at their row index and the media rows
     #    continue from there, so text length shifts the whole media clock.
@@ -296,6 +307,18 @@ def build_packed_sequence(
     width_grid = _spatial_position_grid(latent_width, pw, sqrt_area)
     hh, ww = np.meshgrid(height_grid, width_grid, indexing="ij")
     frame_grid = np.stack([hh.reshape(-1), ww.reshape(-1)], axis=-1)
+
+    # reference-image rows: one latent frame each, on the reference's own aspect-normalized grid,
+    # pinned at the running cursor (the serving layout's ref_img segments)
+    for index, (ref_rows, (_ref_h, _ref_w)) in enumerate(zip(ref_row_counts, ref_image_grids)):
+        ref_sqrt = np.sqrt(_ref_h * _ref_w)
+        ref_h_grid = _spatial_position_grid(_ref_h, ph, ref_sqrt)
+        ref_w_grid = _spatial_position_grid(_ref_w, pw, ref_sqrt)
+        rhh, rww = np.meshgrid(ref_h_grid, ref_w_grid, indexing="ij")
+        ref_frame = np.stack([rhh.reshape(-1), rww.reshape(-1)], axis=-1)
+        lo = ref_image_start + sum(ref_row_counts[:index])
+        position_ids[lo : lo + ref_rows, 0] = float(num_text + index)
+        position_ids[lo : lo + ref_rows, 1:] = ref_frame
 
     for index, anchor in enumerate(keyframe_anchors):
         if anchor == "first":
@@ -318,7 +341,7 @@ def build_packed_sequence(
     # reference rows form the contiguous prefix the row content and timestep assignment expect.
     offset = audio_start
     for block_latents, block_origin in (
-        (ref_audio_latents, float(num_text)),
+        (ref_audio_latents, float(num_text + len(ref_image_grids))),
         (num_audio_latents, origin),
     ):
         n = block_latents * AUDIO_CHANNELS
@@ -357,7 +380,7 @@ def build_packed_sequence(
         video_indices=mx.array(video_idx.astype(np.int32)),
         audio_indices=mx.array(audio_idx.astype(np.int32)),
         text_indices=mx.array(text_idx.astype(np.int32)),
-        num_condition_video_rows=num_condition_rows,
+        num_condition_video_rows=num_condition_rows + num_ref_image_rows,
         num_condition_audio_rows=num_ref_audio_rows,
     )
 

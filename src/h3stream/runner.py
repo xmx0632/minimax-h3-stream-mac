@@ -519,7 +519,6 @@ def generate_experimental(
             memory_limit_bytes=limit,
             vision_tower_path=vision_tower_path,
         )
-        progress(f"Ref2VA 参考：图 {len(request.reference_images)} 张，无锚点行")
         keyframe_anchors = ()
     else:
         text_embeds = _load_or_encode_text(
@@ -534,6 +533,22 @@ def generate_experimental(
         keyframe_anchors = ()
 
     latent_height, latent_width = request.height // 16, request.width // 16
+    ref_image_rows = None
+    ref_image_grids = ()
+    if request.reference_images:
+        from PIL import Image
+
+        from .mlx_keyframe import encode_reference_image_rows
+
+        images = []
+        for image_path in request.reference_images:
+            with Image.open(image_path) as handle:
+                images.append(handle.convert("RGB"))
+        ref_image_rows, ref_image_grids = encode_reference_image_rows(
+            str(paths["video_vae"]), images, cfg.patch_size
+        )
+        del images
+        mx.eval(ref_image_rows)
     ref_audio_rows = None
     if request.reference_audios:
         from .mlx_keyframe import encode_reference_audio_rows, load_reference_waveform
@@ -559,7 +574,14 @@ def generate_experimental(
         cfg.patch_size,
         keyframe_anchors,
         ref_audio_latents,
+        ref_image_grids,
     )
+    if request.reference_images:
+        progress(
+            f"Ref2VA 参考：图 {len(request.reference_images)} 张"
+            f"（条件行 {layout.num_condition_video_rows}，含 ref_img 隐向量行），"
+            f"音频 {ref_audio_latents} 隐帧"
+        )
     timestep_table, timestep_plan = _build_timestep_plan(
         layout, video_scheduler.timesteps, audio_scheduler.timesteps
     )
@@ -593,6 +615,24 @@ def generate_experimental(
             )
             del keyframe_images
 
+        if ref_image_rows is not None:
+            from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG
+
+            # the serving implementation mixes each visual condition separately from a generator
+            # reseeded to the request seed; do the same before the request noise stream starts
+            pieces = []
+            offset = 0
+            for rows_in_image in [(g[0] // 2) * (g[1] // 2) for g in ref_image_grids]:
+                mx.random.seed(request.seed)
+                chunk = ref_image_rows[offset : offset + rows_in_image]
+                noise = mx.random.normal(chunk.shape).astype(mx.float32)
+                aug = mx.array(np.float32(KEYFRAME_NOISE_AUG))
+                pieces.append(aug * chunk + (mx.array(np.float32(1.0)) - aug) * noise)
+                offset += rows_in_image
+            ref_image_rows = mx.concatenate(pieces)
+            del pieces
+            mx.eval(ref_image_rows)
+
         mx.random.seed(request.seed)
         if condition_rows is not None:
             from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG
@@ -608,6 +648,10 @@ def generate_experimental(
             (1, cfg.latents_dim, request.video_latent_frames, latent_height, latent_width)
         ).astype(mx.float32)
         video_rows = patchify_video_latents(initial_video, cfg.patch_size)
+        if ref_image_rows is not None:
+            # packed order: keyframe anchors, then reference-image rows, then the target
+            video_rows = mx.concatenate((ref_image_rows, video_rows))
+            del ref_image_rows
         if condition_rows is not None:
             video_rows = mx.concatenate((condition_rows, video_rows))
             del condition_rows

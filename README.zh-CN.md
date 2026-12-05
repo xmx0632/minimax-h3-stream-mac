@@ -214,7 +214,7 @@ minimax-h3-stream-mac/models/
 |---|---|---|
 | `--first-frame <图>` | FL2VA | 首帧锚定：拉伸铺画布，隐向量以 t=0.999 锚在第 0 隐帧 |
 | `--last-frame <图>` | FL2VA | 尾帧锚定：与 `--first-frame` 组合（也可单用），按画布 cover-crop |
-| `--reference-image <图>`（可重复） | Ref2VA | 内容参考图：走视觉塔进文本序列（`<Picture i>: ` 视觉块），**不加锚点行、不当视频帧**，只锁主体/风格 |
+| `--reference-image <图>`（可重复） | Ref2VA | 内容参考图双通路：视觉塔进文本序列（`<Picture i>: ` 视觉块）+ VAE 隐向量条件行（ref_img 段、自身长宽比网格、t=0.999 钉住），锁主体/风格、不当视频帧 |
 | `--reference-audio <音频>`（可重复） | Ref2VA | 音频参考：文本侧 `<Audio j>: ` 标签 + 干净立体声条件行（t=1.0）排在目标音频前 |
 
 参考类（`--reference-*`）与关键帧类（`--first-frame`/`--last-frame`）暂互斥。
@@ -242,6 +242,8 @@ minimax-h3-stream-mac/models/
   --audio \
   --i-understand-experimental
 ```
+
+**ref2va 基座**：`models/pih3_ref2va_mlx_q4.safetensors`（12.65 GB，SHA-256 `e61da410…`）同为本地转换产物——用与 FL2VA 相同的 `scripts/convert_pih3_pruned.py`，把现役环境的 Ref2VA 剪枝基座（`minimax_h3_ref2va_pruned_int8_convrot.safetensors`，只读）与 pi-H3 2 步 DWD 适配器合并。参考条件行在 `--transformer` 指向它时才是按训练分布的行为。角色定妆建议用六段式提示词规范（subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music），台词写 `<d>[中文] 台词。</d>`；自由提示词也可用。
 
 **token 预算**：每个视觉块约占 `(高/32) × (宽/32) + 16` 个文本编码 token（640×384 单图约 260，双图约 520），记得抬高 `--text-tokens`。I2V/参考运行分别缓存 `text_condition_i2v.npz` / `text_condition_refs.npz`，键值包含提示词**和**全部条件文件的字节。
 

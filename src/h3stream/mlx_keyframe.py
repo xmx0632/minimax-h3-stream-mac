@@ -214,5 +214,69 @@ def encode_reference_audio_rows(vae_path: str, waveform: np.ndarray) -> Any:
     return rows
 
 
+
+
+def encode_reference_image_rows(
+    vae_path: str,
+    images: list,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+    *,
+    vae_config: Any | None = None,
+):
+    """Ref2VA reference images -> packed, normalized latent rows **at each image's own size**.
+
+    Unlike keyframes (which stretch onto the target canvas), a reference keeps its own aspect:
+    it is resized to its own ``smart_resize`` multiple of 32 and spatially encoded there, so its
+    rows land on its own latent grid. Posterior sampling (seed 42, the same stream convention as
+    keyframes) and the float16 round trip are shared with :func:`encode_keyframe_rows`. The
+    caller mixes in the ``visual_cond_noise_aug`` level (0.999) afterwards, per condition, off
+    the request seed.
+
+    Returns ``(rows, grids)`` with one ``(latent_h, latent_w)`` grid per image.
+    """
+    import mlx.core as mx
+    from minimax_h3_mlx.packing import (
+        KEYFRAME_ENCODE_SEED,
+        PIXEL_MEAN,
+        PIXEL_STD,
+        patchify_video_latents,
+    )
+
+    from .mlx_vision_stream import smart_resize
+
+    with video_encoder_lease(vae_path, config=vae_config) as vae:
+        cfg = vae.config
+        latents_mean = mx.array(np.array(cfg.latents_mean, np.float32)).reshape(1, -1, 1, 1, 1)
+        latents_std = mx.array(np.array(cfg.latents_std, np.float32)).reshape(1, -1, 1, 1, 1)
+        pixel_mean = np.array(PIXEL_MEAN, np.float32).reshape(1, 3, 1, 1, 1)
+        pixel_std = np.array(PIXEL_STD, np.float32).reshape(1, 3, 1, 1, 1)
+
+        mx.random.seed(KEYFRAME_ENCODE_SEED)
+        rows = []
+        grids = []
+        for image in images:
+            h_bar, w_bar = smart_resize(image.height, image.width)
+            prepared = image.convert("RGB")
+            if prepared.size != (w_bar, h_bar):
+                from PIL import Image as _Image
+
+                prepared = prepared.resize((w_bar, h_bar), _Image.Resampling.LANCZOS)
+            pixels = np.asarray(prepared, dtype=np.float32).transpose(2, 0, 1)[None, :, None]
+            pixels = (pixels / 255.0 - pixel_mean) / pixel_std
+            moments = vae._encode_clip(mx.array(pixels).transpose(0, 2, 3, 4, 1))
+            channels = cfg.latent_channels
+            mean, logvar = moments[..., :channels], moments[..., channels:]
+            logvar = mx.clip(logvar, -30.0, 20.0)
+            latent = mean + mx.exp(0.5 * logvar) * mx.random.normal(mean.shape)
+            latent = latent.transpose(0, 4, 1, 2, 3).astype(mx.float16).astype(mx.float32)
+            normalized = (latent - latents_mean) / latents_std
+            rows.append(patchify_video_latents(normalized, patch_size))
+            grids.append((h_bar // 16, w_bar // 16))
+        result = mx.concatenate(rows)
+        mx.eval(result)
+        result = mx.stop_gradient(result)
+        mx.eval(result)
+    return result, tuple(grids)
+
 __all__ = ["audio_encoder_lease", "encode_keyframe_rows", "encode_reference_audio_rows",
-           "load_reference_waveform", "video_encoder_lease"]
+           "encode_reference_image_rows", "load_reference_waveform", "video_encoder_lease"]
