@@ -139,12 +139,14 @@ def build_request_tokens(
     tokenizer_json: str | Path,
     prompt: str,
     requests: Sequence[ImageRequest],
+    audio_count: int = 0,
 ) -> tuple[list[int], np.ndarray]:
-    """H3's FL2VA presentation: per image a ``"<Picture i>: "`` label, a vision block
-    (``<|vision_start|>`` + one ``<|image_pad|>`` per merged patch + ``<|vision_end|>``),
+    """H3's FL2VA/Ref2VA presentation: per image a ``"<Picture i>: "`` label and a vision block
+    (``<|vision_start|>`` + one ``<|image_pad|>`` per merged patch + ``<|vision_end|>``), then
+    per reference audio a bare ``"<Audio j>: "`` label (audio never enters the conditioner),
     then the prompt verbatim. No chat template, no special tokens on the text.
 
-    Returns the token ids and the per-row modality tags (the whole vision block including its
+    Returns the token ids and the per-row modality tags (the whole vision block including the
     flanking tokens is tagged *video* — that tag is what the DiT's AdaLN keys off).
     """
     from minimax_h3_mlx.config import TAG_TEXT, TAG_VIDEO
@@ -160,6 +162,10 @@ def build_request_tokens(
         )
         token_ids += label + block
         tags += [TAG_TEXT] * len(label) + [TAG_VIDEO] * len(block)
+    for index in range(audio_count):
+        label = tokenize_prompt(tokenizer_json, f"<Audio {index + 1}>: ")
+        token_ids += label
+        tags += [TAG_TEXT] * len(label)
     prompt_ids = tokenize_prompt(tokenizer_json, prompt)
     token_ids += prompt_ids
     tags += [TAG_TEXT] * len(prompt_ids)
@@ -237,6 +243,7 @@ def encode_vision_request(
     tokenizer_json: str | Path,
     prompt: str,
     images: list,
+    audio_count: int = 0,
     *,
     cfg: TextConfig | None = None,
     bits: int = 4,
@@ -257,34 +264,37 @@ def encode_vision_request(
         tower_dtype = mx.float32  # the serving environment computes the tower in float32
 
     requests = [preprocess_image(image) for image in images]
-    patches = mx.array(np.concatenate([request.patches for request in requests])).astype(tower_dtype)
-    grids = np.array([request.grid_thw for request in requests], dtype=np.int64)
-
-    tower = load_vision_tower(str(vision_tower_path), dtype=tower_dtype)
-    try:
-        merged, deepstack = tower(patches, grids)
-        mx.eval(merged, *deepstack)
-        merged = mx.stop_gradient(merged)
-        deepstack = [mx.stop_gradient(feature) for feature in deepstack]
-        mx.eval(merged, *deepstack)
-    finally:
-        del tower
-        gc.collect()
-        clear_mlx_cache()
-
-    token_ids, tags = build_request_tokens(tokenizer_json, prompt, requests)
+    token_ids, tags = build_request_tokens(tokenizer_json, prompt, requests, audio_count)
     positions = build_mrope_positions(token_ids, requests)
-
     rope = build_mrope_tables(positions, cfg)
     embeds = embed_token_ids(text_store, token_ids)
     image_rows = mx.array(
         np.flatnonzero(np.array(token_ids) == IMAGE_PAD_TOKEN), dtype=mx.int32
     )
-    # Exact splice: scatter the vision embeddings into zeros (0 + v carries no rounding),
-    # then select rows with `where` — mlx has no set-style scatter.
-    updates = mx.zeros_like(embeds).at[0, image_rows].add(merged.astype(embeds.dtype))
-    row_mask = mx.array(np.array(token_ids) == IMAGE_PAD_TOKEN)[None, :, None]
-    spliced = mx.where(row_mask, updates, embeds)
+
+    spliced = embeds
+    deepstack_embeds = None
+    if requests:
+        patches = mx.array(np.concatenate([request.patches for request in requests])).astype(tower_dtype)
+        grids = np.array([request.grid_thw for request in requests], dtype=np.int64)
+        tower = load_vision_tower(str(vision_tower_path), dtype=tower_dtype)
+        try:
+            merged, deepstack = tower(patches, grids)
+            mx.eval(merged, *deepstack)
+            merged = mx.stop_gradient(merged)
+            deepstack = [mx.stop_gradient(feature) for feature in deepstack]
+            mx.eval(merged, *deepstack)
+        finally:
+            del tower
+            gc.collect()
+            clear_mlx_cache()
+
+        # Exact splice: scatter the vision embeddings into zeros (0 + v carries no rounding),
+        # then select rows with `where` — mlx has no set-style scatter.
+        updates = mx.zeros_like(embeds).at[0, image_rows].add(merged.astype(embeds.dtype))
+        row_mask = mx.array(np.array(token_ids) == IMAGE_PAD_TOKEN)[None, :, None]
+        spliced = mx.where(row_mask, updates, embeds)
+        deepstack_embeds = [feature.astype(embeds.dtype) for feature in deepstack]
     mx.eval(spliced)
 
     hidden = encode_token_ids(
@@ -297,7 +307,7 @@ def encode_vision_request(
         memory_limit_bytes=memory_limit_bytes,
         inputs_embeds=spliced,
         rope_tables=rope,
-        deepstack_embeds=[feature.astype(embeds.dtype) for feature in deepstack],
+        deepstack_embeds=deepstack_embeds,
         image_rows=image_rows,
     )
     return hidden, tags

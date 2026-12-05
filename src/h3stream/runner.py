@@ -157,7 +157,7 @@ def _vision_tower_path(model_dir: str | Path) -> Path:
     path = Path(model_dir) / "vision_tower.safetensors"
     if not path.is_file():
         raise ModelSetError(
-            "keyframe/reference image conditioning needs the Qwen3-VL vision tower at "
+            "keyframe/reference conditioning needs the Qwen3-VL vision tower at "
             f"{path}; produce it read-only from the serving ComfyUI checkpoint with "
             "scripts/extract_vision_tower.py"
         )
@@ -227,6 +227,86 @@ def _load_or_encode_text_i2v(
         paths["tokenizer"],
         request.prompt,
         images,
+        cfg=TextConfig(),
+        progress=progress,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    mx.eval(hidden)
+    _atomic_npz(
+        cache,
+        request_sha256=np.array(digest),
+        hidden=np.array(hidden.astype(mx.float32)),
+        token_tags=np.array(tags, dtype=np.int64),
+    )
+    return hidden, tags
+
+
+def _load_or_encode_text_refs(
+    paths: dict[str, Path],
+    request: H3Request,
+    run_dir: Path,
+    progress,
+    *,
+    memory_limit_bytes: int,
+    vision_tower_path: Path,
+):
+    """The Ref2VA text phase: reference images through the vision tower, no anchor rows.
+
+    Same streamed encoder path as FL2VA (vision blocks + M-RoPE + deepstack), but the request
+    carries no keyframes: the references only shape the conditioning, so the packed sequence
+    stays text + audio + video and nothing is pinned in the denoise loop. The cache key folds
+    in every reference image's bytes.
+    """
+    import mlx.core as mx
+    from PIL import Image
+
+    from .mlx_store import MLXTensorStore
+    from .mlx_vision_stream import MERGE_SIZE, PATCH_SIZE, encode_vision_request, smart_resize
+
+    image_paths = request.reference_images
+    digest = hashlib.sha256(_prompt_digest(request).encode("utf-8"))
+    for media_path in (*image_paths, *request.reference_audios):
+        with open(media_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 22), b""):
+                digest.update(chunk)
+    digest = digest.hexdigest()
+
+    cache = run_dir / "text_condition_refs.npz"
+    if cache.exists():
+        with np.load(cache, allow_pickle=False) as data:
+            if str(data["request_sha256"].item()) == digest:
+                hidden = mx.array(data["hidden"].astype(np.float32)).astype(mx.bfloat16)
+                tags = np.array(data["token_tags"])
+                mx.eval(hidden)
+                return hidden, tags
+
+    images = []
+    for image_path in image_paths:
+        with Image.open(image_path) as handle:
+            images.append(handle.convert("RGB"))
+
+    vision_tokens = 0
+    for image in images:
+        h_bar, w_bar = smart_resize(image.height, image.width)
+        # merged pads plus the flanking start/end tokens
+        vision_tokens += (h_bar // (PATCH_SIZE * MERGE_SIZE)) * (w_bar // (PATCH_SIZE * MERGE_SIZE)) + 3
+    label_and_prompt = sum(
+        len(tokenize_prompt(paths["tokenizer"], f"<Picture {index + 1}>: "))
+        for index in range(len(images))
+    ) + len(tokenize_prompt(paths["tokenizer"], request.prompt))
+    if vision_tokens + label_and_prompt > request.text_tokens_budget:
+        raise ValueError(
+            f"reference-image request needs {vision_tokens + label_and_prompt} text-encoder tokens "
+            f"(vision blocks {vision_tokens}), over configured budget {request.text_tokens_budget}; "
+            "raise --text-tokens"
+        )
+    hidden, tags = encode_vision_request(
+        MLXTensorStore(paths["text_encoder"]),
+        vision_tower_path,
+        paths["tokenizer"],
+        request.prompt,
+        images,
+        audio_count=len(request.reference_audios),
         cfg=TextConfig(),
         progress=progress,
         memory_limit_bytes=memory_limit_bytes,
@@ -426,6 +506,21 @@ def generate_experimental(
             vision_tower_path=vision_tower_path,
         )
         keyframe_anchors = request.keyframe_anchors
+    elif request.reference_images or request.reference_audios:
+        for image_path in request.reference_images:
+            if not Path(image_path).is_file():
+                raise ModelSetError(f"reference image missing: {image_path}")
+        vision_tower_path = _vision_tower_path(model_dir)
+        text_embeds, text_tags = _load_or_encode_text_refs(
+            paths,
+            request,
+            run_dir,
+            layer_progress,
+            memory_limit_bytes=limit,
+            vision_tower_path=vision_tower_path,
+        )
+        progress(f"Ref2VA 参考：图 {len(request.reference_images)} 张，无锚点行")
+        keyframe_anchors = ()
     else:
         text_embeds = _load_or_encode_text(
             paths,
@@ -439,6 +534,22 @@ def generate_experimental(
         keyframe_anchors = ()
 
     latent_height, latent_width = request.height // 16, request.width // 16
+    ref_audio_rows = None
+    if request.reference_audios:
+        from .mlx_keyframe import encode_reference_audio_rows, load_reference_waveform
+
+        pieces = []
+        for audio_path in request.reference_audios:
+            waveform = load_reference_waveform(audio_path)
+            pieces.append(encode_reference_audio_rows(str(paths["audio_vae"]), waveform))
+            del waveform
+        ref_audio_rows = mx.concatenate(pieces)
+        del pieces
+        mx.eval(ref_audio_rows)
+        ref_audio_rows = mx.stop_gradient(ref_audio_rows)
+        mx.eval(ref_audio_rows)
+        progress(f"Ref2VA 音频参考：{ref_audio_rows.shape[0] // AUDIO_CHANNELS} 个音频隐帧（干净条件行）")
+    ref_audio_latents = 0 if ref_audio_rows is None else ref_audio_rows.shape[0] // AUDIO_CHANNELS
     layout = build_packed_sequence(
         text_tags,
         request.video_latent_frames,
@@ -447,6 +558,7 @@ def generate_experimental(
         request.audio_latent_frames,
         cfg.patch_size,
         keyframe_anchors,
+        ref_audio_latents,
     )
     timestep_table, timestep_plan = _build_timestep_plan(
         layout, video_scheduler.timesteps, audio_scheduler.timesteps
@@ -502,6 +614,9 @@ def generate_experimental(
         audio_rows = mx.random.normal(
             (request.audio_latent_frames * AUDIO_CHANNELS, cfg.audio_latents_dim)
         ).astype(mx.float32)
+        if ref_audio_rows is not None:
+            audio_rows = mx.concatenate((ref_audio_rows, audio_rows))
+            del ref_audio_rows
         start_step = 0
     else:
         start_step, video_rows, audio_rows = restored
@@ -536,6 +651,7 @@ def generate_experimental(
         state.advance(phase="denoise")
         save_state(state_path, state)
         n_condition = layout.num_condition_video_rows
+        n_condition_audio = layout.num_condition_audio_rows
         for index in range(start_step, actual_steps):
             step_started = time.perf_counter()
             want_hidden = dwd_head is not None and index == actual_steps - 1
@@ -571,11 +687,21 @@ def generate_experimental(
                     float(video_scheduler.timesteps[index].item()),
                     video_rows,
                 )
-            audio_rows = audio_scheduler.step(
-                audio_pred[0].astype(mx.float32),
-                float(audio_scheduler.timesteps[index].item()),
-                audio_rows,
-            )
+            if n_condition_audio:
+                # Reference audio rows stay clean at t = 1.0 for the whole run: only the
+                # generated rows are ever written back, same re-imposition as keyframes.
+                stepped_audio = audio_scheduler.step(
+                    audio_pred[0, n_condition_audio:].astype(mx.float32),
+                    float(audio_scheduler.timesteps[index].item()),
+                    audio_rows[n_condition_audio:],
+                )
+                audio_rows = mx.concatenate((audio_rows[:n_condition_audio], stepped_audio))
+            else:
+                audio_rows = audio_scheduler.step(
+                    audio_pred[0].astype(mx.float32),
+                    float(audio_scheduler.timesteps[index].item()),
+                    audio_rows,
+                )
             mx.eval(video_rows, audio_rows)
             if want_hidden:
                 # Pixels come from the final hidden states of the video segment; the
@@ -627,7 +753,7 @@ def generate_experimental(
         state.advance(phase="audio_decode")
         save_state(state_path, state)
         audio, sample_rate = decode_audio_rows(
-            audio_rows,
+            audio_rows[n_condition_audio:],
             str(paths["audio_vae"]),
             num_audio_latents=request.audio_latent_frames,
         )

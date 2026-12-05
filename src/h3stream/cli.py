@@ -49,6 +49,9 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         transformer_path=str(args.transformer) if args.transformer else "",
         first_frame=str(args.first_frame) if args.first_frame else "",
         last_frame=str(args.last_frame) if args.last_frame else "",
+        reference_images=tuple(str(path) for path in args.reference_image) if args.reference_image else (),
+        reference_audios=tuple(str(path) for path in args.reference_audio) if args.reference_audio else (),
+
     )
 
 
@@ -235,6 +238,12 @@ def build_parser() -> argparse.ArgumentParser:
                             "先用 scripts/extract_vision_tower.py 提取")
         p.add_argument("--last-frame", type=Path, default=None,
                        help="尾帧条件图（与 --first-frame 组合成首尾帧锚定；可单独使用）")
+        p.add_argument("--reference-image", type=Path, action="append", default=None,
+                       help="Ref2VA 内容参考图，可重复传入多张；只经视觉塔约束主体/风格，"
+                            "不作为视频帧、不加锚点行；需要 models/vision_tower.safetensors")
+        p.add_argument("--reference-audio", type=Path, action="append", default=None,
+                       help="Ref2VA 音频参考，可重复传入多个；文本侧加 <Audio j>: 标签，"
+                            "隐空间以干净条件行（t=1.0）排在目标音频前")
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)

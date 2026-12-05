@@ -207,15 +207,37 @@ over, choose a new `--run-dir` or pass `--no-resume` explicitly.
 
 `--first-frame` anchors one image at the video's start; adding `--last-frame` anchors a
 second image at the end (the first is stretched onto the canvas, the second cover-cropped
-onto it). Either flag works alone or together.
+onto it). Either flag works alone or together. Each keyframe's VAE latent becomes a noised
+anchor row pinned at `t = 0.999` for every step; the model sees both ends and generates the
+motion between them.
 
-### First-frame image-to-video (FL2VA)
+### Reference images (Ref2VA)
 
-Adding `--first-frame <image>` conditions the generation on that image's content (the model's
-FL2VA mode): the Qwen3-VL vision tower encodes the frame, its vision block enters the text
-sequence with 3-D M-RoPE and deepstack features, and the frame's VAE latent becomes a noised
-anchor row pinned at `t = 0.999` for every step. The plain text-to-video path is untouched —
-the same request without `--first-frame` produces byte-identical output.
+`--reference-image <path>` (repeatable) conditions the generation on content references:
+each image goes through the Qwen3-VL vision tower and enters the text sequence as a
+`"<Picture i>: "` vision block, exactly like a keyframe, but **no** packed anchor rows and no
+keyframe latents follow — the references shape subject and style only, never a frame of the
+video. The denoise loop is therefore identical to plain T2V.
+
+### Reference audio (Ref2VA)
+
+`--reference-audio <path>` (repeatable) adds an audio reference: the conditioner sees a bare
+`"<Audio j>: "` label (audio never enters the vision tower), while the reference's audio-VAE
+latent packs as **clean** stereo condition rows pinned at timestep 1.0 ahead of the target
+audio — the whole target timeline shifts past the reference's span. Works with or without
+`--reference-image`.
+
+References and keyframes are mutually exclusive for now (`--reference-*` cannot be combined
+with `--first-frame`/`--last-frame`).
+
+### Shared setup and a full example
+
+Every image/audio conditioning flag needs the Qwen3-VL vision tower for its text-side vision
+blocks (audio-only references skip it but the file must exist). The keyframe flags
+additionally encode latents through the video VAE's spatial encoder. The plain text-to-video
+path is untouched — the same request without any conditioning flag produces byte-identical
+output. A first-frame example (add `--last-frame` / `--reference-image` / `--reference-audio`
+as needed):
 
 The tower weights are not part of the pinned download; produce them once, read-only, from the
 serving ComfyUI text-encoder checkpoint (BF16 `visual.*` subtree, ~1.2 GB):

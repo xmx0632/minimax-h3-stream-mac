@@ -45,7 +45,12 @@ class H3Request:
     AdaLN-pruned pi-H3 checkpoint via ``transformer_path``. ``first_frame`` /
     ``last_frame`` name image files for FL2VA keyframe conditioning (anchored at the
     video's first / last latent frame; the first is stretched onto the canvas, any
-    later one cover-cropped onto it); both empty means plain text-to-video.
+    later one cover-cropped onto it). ``reference_images`` carries Ref2VA content
+    references: images that condition the generation through the vision tower only --
+    they set subject and style, never become frames of the video and add no packed
+    anchor rows. ``reference_audios`` carries Ref2VA audio references: a bare
+    ``"<Audio j>: "`` label plus clean stereo condition rows pinned at timestep 1.0
+    ahead of the target audio. All four empty means plain text-to-video.
     """
 
     prompt: str
@@ -68,6 +73,8 @@ class H3Request:
     transformer_path: str = ""
     first_frame: str = ""
     last_frame: str = ""
+    reference_images: tuple[str, ...] = ()
+    reference_audios: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -110,6 +117,18 @@ class H3Request:
             raise ValueError("first_frame must be a path string (empty for text-to-video)")
         if not isinstance(self.last_frame, str):
             raise ValueError("last_frame must be a path string (empty for no end anchor)")
+        if not isinstance(self.reference_images, tuple) or not all(
+            isinstance(item, str) for item in self.reference_images
+        ):
+            raise ValueError("reference_images must be a tuple of path strings")
+        if not isinstance(self.reference_audios, tuple) or not all(
+            isinstance(item, str) for item in self.reference_audios
+        ):
+            raise ValueError("reference_audios must be a tuple of path strings")
+        if (self.reference_images or self.reference_audios) and (self.first_frame or self.last_frame):
+            raise ValueError(
+                "Ref2VA references cannot be combined with FL2VA keyframes yet"
+            )
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":
@@ -169,6 +188,10 @@ class H3Request:
 
     def as_dict(self) -> dict[str, object]:
         result = asdict(self)
+        # tuples serialize to JSON lists; normalize so a state.json round trip still compares
+        # equal against a freshly built request on resume
+        result["reference_images"] = list(self.reference_images)
+        result["reference_audios"] = list(self.reference_audios)
         result.update(
             duration_seconds=self.duration_seconds,
             video_latent_frames=self.video_latent_frames,

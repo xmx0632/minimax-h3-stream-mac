@@ -257,27 +257,34 @@ def build_packed_sequence(
     num_audio_latents: int,
     patch_size: tuple[int, int, int],
     keyframe_anchors: tuple[str, ...] = (),
+    ref_audio_latents: int = 0,
 ) -> PackedSequence:
-    """Build the ``[text | keyframe conditions | target audio | target video]`` layout.
+    """Build the ``[text | keyframe conds | ref audio | target audio | target video]`` layout.
 
     Args:
         text_token_tags: modality tag of every text row. Text is tagged ``1``, except the rows of a
             keyframe's vision block, which MiniMax-H3 tags ``0`` (video).
         keyframe_anchors: one entry per keyframe conditioning block, in packed order; ``"first"``
             anchors at the first latent frame, ``"last"`` at the last.
+        ref_audio_latents: Ref2VA reference-audio latent frames. Each contributes two clean stereo
+            rows packed ahead of the target audio, pinned at timestep 1.0, and advances the whole
+            target timeline by one rotary unit per latent.
     """
     _, ph, pw = patch_size
     text_tags = np.asarray(text_token_tags, dtype=np.int64)
     rows_per_frame = (latent_height // ph) * (latent_width // pw)
     num_text = int(text_tags.shape[0])
     num_condition_rows = len(keyframe_anchors) * rows_per_frame
+    num_ref_audio_rows = int(ref_audio_latents) * AUDIO_CHANNELS
     num_audio_rows = num_audio_latents * AUDIO_CHANNELS
     num_video_rows = num_latent_frames * rows_per_frame
-    seq_len = num_text + num_condition_rows + num_audio_rows + num_video_rows
+    seq_len = num_text + num_condition_rows + num_ref_audio_rows + num_audio_rows + num_video_rows
 
     condition_start = num_text
     audio_start = condition_start + num_condition_rows
-    video_start = audio_start + num_audio_rows
+    video_start = audio_start + num_ref_audio_rows + num_audio_rows
+    # the target streams' rotary origin sits after the reference blocks' spans
+    origin = float(num_text) + float(ref_audio_latents)
 
     # 1. The (t, h, w) grid. Text rows sit on the time axis at their row index and the media rows
     #    continue from there, so text length shifts the whole media clock.
@@ -292,10 +299,10 @@ def build_packed_sequence(
 
     for index, anchor in enumerate(keyframe_anchors):
         if anchor == "first":
-            anchor_time = float(num_text)
+            anchor_time = origin
         elif anchor == "last":
             anchor_time = (
-                float(num_text) + _temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
+                origin + _temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
             )
         else:
             raise ValueError(f"A keyframe anchor must be 'first' or 'last', got {anchor!r}.")
@@ -306,18 +313,28 @@ def build_packed_sequence(
 
     # Audio rows are channel-major and share the video's rotary clock: one unit per latent at
     # 40 latents/s equals 24 fps * 5/3. They carry no height coordinate and are pinned to the two
-    # extremes of the width grid.
-    audio_time = float(num_text) + np.arange(num_audio_latents, dtype=np.float64)
-    position_ids[audio_start:video_start, 0] = np.tile(audio_time, AUDIO_CHANNELS)
-    position_ids[audio_start:video_start, 2] = np.concatenate(
-        [
-            np.full(num_audio_latents, float(width_grid[0]), dtype=np.float64),
-            np.full(num_audio_rows - num_audio_latents, float(width_grid[-1]), dtype=np.float64),
-        ]
-    )
+    # extremes of the width grid. Reference audio packs ahead of the target rows at the
+    # pre-reference origin; each block (reference, target) is its own channel-major run, so the
+    # reference rows form the contiguous prefix the row content and timestep assignment expect.
+    offset = audio_start
+    for block_latents, block_origin in (
+        (ref_audio_latents, float(num_text)),
+        (num_audio_latents, origin),
+    ):
+        n = block_latents * AUDIO_CHANNELS
+        if n:
+            block_time = block_origin + np.arange(block_latents, dtype=np.float64)
+            position_ids[offset : offset + n, 0] = np.tile(block_time, AUDIO_CHANNELS)
+            position_ids[offset : offset + n, 2] = np.concatenate(
+                [
+                    np.full(block_latents, float(width_grid[0]), dtype=np.float64),
+                    np.full(n - block_latents, float(width_grid[-1]), dtype=np.float64),
+                ]
+            )
+            offset += n
 
     video_pos = np.empty((num_latent_frames, rows_per_frame, 3), dtype=np.float64)
-    video_pos[:, :, 0] = _temporal_position_grid(num_latent_frames, float(num_text))[:, None]
+    video_pos[:, :, 0] = _temporal_position_grid(num_latent_frames, origin)[:, None]
     video_pos[:, :, 1:] = frame_grid[None]
     position_ids[video_start:] = video_pos.reshape(-1, 3)
 
@@ -341,7 +358,7 @@ def build_packed_sequence(
         audio_indices=mx.array(audio_idx.astype(np.int32)),
         text_indices=mx.array(text_idx.astype(np.int32)),
         num_condition_video_rows=num_condition_rows,
-        num_condition_audio_rows=0,
+        num_condition_audio_rows=num_ref_audio_rows,
     )
 
 

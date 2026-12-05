@@ -270,3 +270,46 @@ def test_build_packed_sequence_first_last_anchors():
     assert expected_last > float(_temporal_position_grid(num_latent_frames, 11.0)[-1])
     # condition rows carry the spatial grid; target rows follow after audio
     assert layout.video_indices.shape[0] == 2 * rows_per_frame + num_latent_frames * rows_per_frame
+
+
+def test_build_request_tokens_with_audio_labels(stub_tokens):
+    request = ImageRequest(np.zeros((4, 1536), dtype=np.float32), (1, 2, 2))
+    token_ids, tags = build_request_tokens(Path("x"), "hello", [request], audio_count=2)
+    start = token_ids.index(VISION_START_TOKEN)
+    end = token_ids.index(VISION_END_TOKEN)
+    # audio labels come after the vision block, before the prompt: "<Audio 1>: " then "<Audio 2>: "
+    audio_label = [1000 + (ord(c) % 900) for c in "<Audio 1>: "]
+    assert token_ids[end + 1 : end + 1 + len(audio_label)] == audio_label
+    assert tags[start : end + 1].sum() == 0  # vision block video-tagged
+    assert (tags[end + 1 :] == 1).all()  # audio labels and prompt are text
+
+
+def test_build_packed_sequence_reference_audio():
+    from minimax_h3_mlx.packing import AUDIO_CHANNELS, build_packed_sequence, build_row_timesteps
+
+    text_tags = np.ones((11,), dtype=np.int64)
+    layout = build_packed_sequence(
+        text_tags, 37, 24, 40, 200, (1, 2, 2), (), ref_audio_latents=50
+    )
+    assert layout.num_condition_audio_rows == 50 * AUDIO_CHANNELS
+    assert layout.sequence_length == 11 + 50 * 2 + 200 * 2 + 37 * 20 * 12
+
+    distinct, inverse = build_row_timesteps(layout, 0.5, 0.3, 0.999, 1.0)
+    rows_t = np.array(distinct)[np.array(inverse)]
+    a_idx = np.array(layout.audio_indices.tolist())
+    assert (rows_t[a_idx[: 50 * 2]] == 1.0).all()  # reference rows pinned clean
+    assert (rows_t[a_idx[50 * 2 :]] == 0.3).all()  # target rows follow the audio schedule
+
+    pos = np.array(layout.position_ids)
+    # per-block channel-major: [ch0 ref, ch1 ref, ch0 target, ch1 target]
+    times = [float(pos[a_idx[i], 0]) for i in (0, 49, 50, 99, 100, 299, 300, 499)]
+    assert times == [11.0, 60.0, 11.0, 60.0, 61.0, 260.0, 61.0, 260.0]
+    # the whole target timeline (audio and video) shifts past the reference span
+    v_idx = np.array(layout.video_indices.tolist())
+    assert float(pos[v_idx[0], 0]) == 61.0
+
+    # zero references reproduces the plain grid byte for byte
+    plain = build_packed_sequence(text_tags, 37, 24, 40, 200, (1, 2, 2), ())
+    again = build_packed_sequence(text_tags, 37, 24, 40, 200, (1, 2, 2), (), 0)
+    assert np.array_equal(np.array(plain.position_ids), np.array(again.position_ids))
+    assert plain.sequence_length == again.sequence_length

@@ -36,3 +36,27 @@ def test_plan_has_wide_uncertainty():
     assert report.estimated_hours[0] < report.estimated_hours[1]
     assert report.recommended_free_bytes > report.model_bytes
     assert report.estimated_process_peak_bytes[1] <= 13 * 1024**3
+
+
+def test_reference_images_validation_and_rows():
+    import pytest
+
+    from h3stream.config import H3Request
+
+    plain = H3Request(prompt="x")
+    assert plain.reference_images == ()
+    assert plain.condition_video_rows == 0  # references add no packed rows
+
+    refs = H3Request(prompt="x", reference_images=("a.png", "b.png"))
+    assert refs.condition_video_rows == 0
+    as_dict = refs.as_dict()
+    assert as_dict["reference_images"] == ["a.png", "b.png"]  # JSON-round-trip safe
+
+    with pytest.raises(ValueError):
+        H3Request(prompt="x", first_frame="a.png", reference_audios=("c.wav",))
+    auds = H3Request(prompt="x", reference_audios=("a.wav", "b.wav"))
+    assert auds.as_dict()["reference_audios"] == ["a.wav", "b.wav"]
+    with pytest.raises(ValueError):
+        H3Request(prompt="x", first_frame="a.png", reference_images=("b.png",))
+    with pytest.raises(ValueError):
+        H3Request(prompt="x", reference_images=["a.png"])  # must be a tuple of strings
