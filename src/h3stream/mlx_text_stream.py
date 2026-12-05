@@ -188,17 +188,29 @@ def encode_token_ids(
     group_size: int = 64,
     progress: Callable[[str, int, int, int], None] | None = None,
     memory_limit_bytes: int | None = None,
+    inputs_embeds=None,
+    rope_tables=None,
+    deepstack_embeds: list | None = None,
+    image_rows=None,
 ):
-    """Return H3's unnormalized layer-50 text conditioning."""
+    """Return H3's unnormalized layer-50 text conditioning.
+
+    The optional arguments carry the FL2VA vision path and default to the plain T2V behavior:
+    ``inputs_embeds`` replaces the embedding lookup (vision embeddings spliced into image-pad
+    rows), ``rope_tables`` replaces the 1-D RoPE (3-D M-RoPE cos/sin), and ``deepstack_embeds``
+    are added at ``image_rows`` after the first ``len(deepstack_embeds)`` layers.
+    """
 
     mx, nn = _mx_nn()
     cfg = cfg or TextConfig()
-    hidden = embed_token_ids(store, token_ids)
-    rope = build_rope(len(token_ids), cfg)
+    hidden = embed_token_ids(store, token_ids) if inputs_embeds is None else inputs_embeds
+    rope = build_rope(len(token_ids), cfg) if rope_tables is None else rope_tables
     mask = nn.MultiHeadAttention.create_additive_causal_mask(len(token_ids), dtype=mx.bfloat16)
     for layer in range(cfg.layers):
         with text_layer_lease(store, layer, cfg, bits=bits, group_size=group_size) as module:
             hidden = module(hidden, mask, rope)
+            if deepstack_embeds is not None and layer < len(deepstack_embeds):
+                hidden = hidden.at[0, image_rows].add(deepstack_embeds[layer])
             mx.eval(hidden)
             hidden = mx.stop_gradient(hidden)
             mx.eval(hidden)

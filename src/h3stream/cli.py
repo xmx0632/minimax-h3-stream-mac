@@ -47,6 +47,7 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         final_step_size_scale=args.final_step_size_scale,
         dwd_decode=args.dwd,
         transformer_path=str(args.transformer) if args.transformer else "",
+        first_frame=str(args.first_frame) if args.first_frame else "",
     )
 
 
@@ -228,6 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="末步用 DWD 像素头直出画面，跳过视频 VAE 解码（需 pi-H3 剪枝基座）")
         p.add_argument("--transformer", type=Path, default=None,
                        help="替换基座检查点（如 pi-H3 剪枝版 pih3_transformer_mlx_q4.safetensors）")
+        p.add_argument("--first-frame", type=Path, default=None,
+                       help="首帧条件图（FL2VA 图生视频）；需要 models/vision_tower.safetensors，"
+                            "先用 scripts/extract_vision_tower.py 提取")
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)

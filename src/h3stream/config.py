@@ -42,7 +42,9 @@ class H3Request:
     timesteps from ``max_raw_t`` down to a final-step-scaled end, pushed through the
     model's own shift for video and audio. ``dwd_decode`` predicts pixels with the DWD
     head at the last step instead of decoding through the video VAE -- requires an
-    AdaLN-pruned pi-H3 checkpoint via ``transformer_path``.
+    AdaLN-pruned pi-H3 checkpoint via ``transformer_path``. ``first_frame`` names an
+    image file for FL2VA first-frame image-to-video conditioning; empty means plain
+    text-to-video.
     """
 
     prompt: str
@@ -63,6 +65,7 @@ class H3Request:
     final_step_size_scale: float = 0.6
     dwd_decode: bool = False
     transformer_path: str = ""
+    first_frame: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -101,6 +104,8 @@ class H3Request:
             raise ValueError("dwd_decode is a pi-Flow/pi-H3 path; set schedule='piflow'")
         if not isinstance(self.transformer_path, str):
             raise ValueError("transformer_path must be a path string (empty for the pinned base)")
+        if not isinstance(self.first_frame, str):
+            raise ValueError("first_frame must be a path string (empty for text-to-video)")
 
     @classmethod
     def from_seconds(cls, prompt: str, seconds: float = 5.0, **kwargs: object) -> "H3Request":
@@ -135,8 +140,13 @@ class H3Request:
         return self.steps
 
     @property
+    def condition_video_rows(self) -> int:
+        """Packed rows an FL2VA first frame adds: one latent frame of 2x2 patches."""
+        return (self.height // 32) * (self.width // 32) if self.first_frame else 0
+
+    @property
     def packed_tokens(self) -> int:
-        return self.text_tokens_budget + self.video_tokens + self.audio_tokens
+        return self.text_tokens_budget + self.video_tokens + self.audio_tokens + self.condition_video_rows
 
     def as_dict(self) -> dict[str, object]:
         result = asdict(self)
@@ -146,6 +156,7 @@ class H3Request:
             audio_latent_frames=self.audio_latent_frames,
             video_tokens=self.video_tokens,
             audio_tokens=self.audio_tokens,
+            condition_video_rows=self.condition_video_rows,
             denoise_steps=self.denoise_steps,
             packed_tokens=self.packed_tokens,
         )

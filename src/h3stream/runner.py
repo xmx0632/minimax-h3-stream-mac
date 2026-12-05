@@ -153,6 +153,89 @@ def _load_or_encode_text(
     return hidden
 
 
+def _vision_tower_path(model_dir: str | Path) -> Path:
+    path = Path(model_dir) / "vision_tower.safetensors"
+    if not path.is_file():
+        raise ModelSetError(
+            f"--first-frame needs the Qwen3-VL vision tower at {path}; "
+            "produce it read-only from the serving ComfyUI checkpoint with "
+            "scripts/extract_vision_tower.py"
+        )
+    return path
+
+
+def _load_or_encode_text_i2v(
+    paths: dict[str, Path],
+    request: H3Request,
+    run_dir: Path,
+    progress,
+    *,
+    memory_limit_bytes: int,
+    vision_tower_path: Path,
+):
+    """The FL2VA text phase: vision tower + M-RoPE + deepstack through the streamed encoder.
+
+    Returns ``(hidden, token_tags)``; the cache key folds in the first-frame image's bytes so a
+    swapped image at the same path cannot reuse a stale conditioning.
+    """
+    import mlx.core as mx
+    from PIL import Image
+
+    from .mlx_store import MLXTensorStore
+    from .mlx_vision_stream import encode_vision_request
+
+    digest = hashlib.sha256(_prompt_digest(request).encode("utf-8"))
+    with open(request.first_frame, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 22), b""):
+            digest.update(chunk)
+    digest = digest.hexdigest()
+
+    cache = run_dir / "text_condition_i2v.npz"
+    if cache.exists():
+        with np.load(cache, allow_pickle=False) as data:
+            if str(data["request_sha256"].item()) == digest:
+                hidden = mx.array(data["hidden"].astype(np.float32)).astype(mx.bfloat16)
+                tags = np.array(data["token_tags"])
+                mx.eval(hidden)
+                return hidden, tags
+
+    with Image.open(request.first_frame) as handle:
+        image = handle.convert("RGB")
+    from .mlx_vision_stream import MERGE_SIZE, PATCH_SIZE, smart_resize
+
+    h_bar, w_bar = smart_resize(image.height, image.width)
+    vision_tokens = (
+        (h_bar // (PATCH_SIZE * MERGE_SIZE)) * (w_bar // (PATCH_SIZE * MERGE_SIZE)) + 3
+    )  # merged pads plus the flanking start/end tokens
+    label_and_prompt = len(tokenize_prompt(paths["tokenizer"], "<Picture 1>: ")) + len(
+        tokenize_prompt(paths["tokenizer"], request.prompt)
+    )
+    if vision_tokens + label_and_prompt > request.text_tokens_budget:
+        raise ValueError(
+            f"first-frame request needs {vision_tokens + label_and_prompt} text-encoder tokens "
+            f"(vision block {vision_tokens}), over configured budget {request.text_tokens_budget}; "
+            "raise --text-tokens"
+        )
+    hidden, tags = encode_vision_request(
+        MLXTensorStore(paths["text_encoder"]),
+        vision_tower_path,
+        paths["tokenizer"],
+        request.prompt,
+        [image],
+        cfg=TextConfig(),
+        progress=progress,
+        memory_limit_bytes=memory_limit_bytes,
+    )
+    mx.eval(hidden)
+    _atomic_npz(
+        cache,
+        request_sha256=np.array(digest),
+        hidden=np.array(hidden.astype(mx.float32)),
+        token_tags=np.array(tags, dtype=np.int64),
+    )
+    return hidden, tags
+
+
 def _build_timestep_plan(layout, video_timesteps, audio_timesteps):
     import mlx.core as mx
     from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG, build_row_timesteps
@@ -324,15 +407,30 @@ def generate_experimental(
 
     state.advance(phase="text")
     save_state(state_path, state)
-    text_embeds = _load_or_encode_text(
-        paths,
-        request,
-        run_dir,
-        layer_progress,
-        memory_limit_bytes=limit,
-    )
-    text_token_count = text_embeds.shape[1]
-    text_tags = np.ones((text_token_count,), dtype=np.int64)
+    if request.first_frame:
+        if not Path(request.first_frame).is_file():
+            raise ModelSetError(f"first-frame image missing: {request.first_frame}")
+        vision_tower_path = _vision_tower_path(model_dir)
+        text_embeds, text_tags = _load_or_encode_text_i2v(
+            paths,
+            request,
+            run_dir,
+            layer_progress,
+            memory_limit_bytes=limit,
+            vision_tower_path=vision_tower_path,
+        )
+        keyframe_anchors = ("first",)
+    else:
+        text_embeds = _load_or_encode_text(
+            paths,
+            request,
+            run_dir,
+            layer_progress,
+            memory_limit_bytes=limit,
+        )
+        text_token_count = text_embeds.shape[1]
+        text_tags = np.ones((text_token_count,), dtype=np.int64)
+        keyframe_anchors = ()
 
     latent_height, latent_width = request.height // 16, request.width // 16
     layout = build_packed_sequence(
@@ -342,19 +440,57 @@ def generate_experimental(
         latent_width,
         request.audio_latent_frames,
         cfg.patch_size,
-        (),
+        keyframe_anchors,
     )
     timestep_table, timestep_plan = _build_timestep_plan(
         layout, video_scheduler.timesteps, audio_scheduler.timesteps
     )
+    if keyframe_anchors:
+        progress(
+            f"FL2VA 首帧条件：文本序列 {text_tags.shape[0]} 行（含视觉块），"
+            f"条件视频行 {layout.num_condition_video_rows}"
+        )
 
     restored = _load_latest_latents(run_dir, request) if resume else None
     if restored is None:
+        # Keyframe rows are encoded before any request noise is drawn; the conditioning noise
+        # comes off the request generator first, then video, then audio — the reference's draw
+        # order, so a seed reproduces the same run.
+        condition_rows = None
+        if request.first_frame:
+            from PIL import Image
+
+            from .mlx_keyframe import encode_keyframe_rows
+
+            with Image.open(request.first_frame) as handle:
+                keyframe_image = handle.convert("RGB")
+            condition_rows = encode_keyframe_rows(
+                str(paths["video_vae"]),
+                [keyframe_image],
+                request.height,
+                request.width,
+                cfg.patch_size,
+            )
+            del keyframe_image
+
         mx.random.seed(request.seed)
+        if condition_rows is not None:
+            from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG
+            from minimax_h3_mlx.scheduler import MiniMaxH3Scheduler
+
+            condition_noise = mx.random.normal(condition_rows.shape).astype(mx.float32)
+            # Anchors are not fully clean: they are noised to t = 0.999 and held there every step.
+            condition_rows = MiniMaxH3Scheduler(shift=12.0).scale_noise(
+                condition_rows, KEYFRAME_NOISE_AUG, condition_noise
+            )
+            del condition_noise
         initial_video = mx.random.normal(
             (1, cfg.latents_dim, request.video_latent_frames, latent_height, latent_width)
         ).astype(mx.float32)
         video_rows = patchify_video_latents(initial_video, cfg.patch_size)
+        if condition_rows is not None:
+            video_rows = mx.concatenate((condition_rows, video_rows))
+            del condition_rows
         audio_rows = mx.random.normal(
             (request.audio_latent_frames * AUDIO_CHANNELS, cfg.audio_latents_dim)
         ).astype(mx.float32)
@@ -391,6 +527,7 @@ def generate_experimental(
 
         state.advance(phase="denoise")
         save_state(state_path, state)
+        n_condition = layout.num_condition_video_rows
         for index in range(start_step, actual_steps):
             step_started = time.perf_counter()
             want_hidden = dwd_head is not None and index == actual_steps - 1
@@ -411,11 +548,21 @@ def generate_experimental(
                 return_hidden=want_hidden,
             )
             video_pred, audio_pred = result[0], result[1]
-            video_rows = video_scheduler.step(
-                video_pred[0].astype(mx.float32),
-                float(video_scheduler.timesteps[index].item()),
-                video_rows,
-            )
+            if n_condition:
+                # Conditioning anchors survive the loop by construction: only the generated
+                # rows are ever written back, so no masking is needed.
+                stepped = video_scheduler.step(
+                    video_pred[0, n_condition:].astype(mx.float32),
+                    float(video_scheduler.timesteps[index].item()),
+                    video_rows[n_condition:],
+                )
+                video_rows = mx.concatenate((video_rows[:n_condition], stepped))
+            else:
+                video_rows = video_scheduler.step(
+                    video_pred[0].astype(mx.float32),
+                    float(video_scheduler.timesteps[index].item()),
+                    video_rows,
+                )
             audio_rows = audio_scheduler.step(
                 audio_pred[0].astype(mx.float32),
                 float(audio_scheduler.timesteps[index].item()),
@@ -424,11 +571,12 @@ def generate_experimental(
             mx.eval(video_rows, audio_rows)
             if want_hidden:
                 # Pixels come from the final hidden states of the video segment; the
-                # stepped latent is not decoded through the video VAE at all.
+                # stepped latent is not decoded through the video VAE at all. The DWD head
+                # eats target rows only — slice the conditioning anchor rows off the front.
                 last_t = mx.array([float(video_scheduler.timesteps[index].item())], dtype=mx.float32)
                 temb = dit.timestep_embeddings(last_t)[0]
                 dwd_frames = dwd_head(
-                    result[2][0],
+                    result[2][0, n_condition:],
                     temb,
                     request.video_latent_frames,
                     latent_height // 2,
@@ -458,7 +606,7 @@ def generate_experimental(
         progress(f"DWD 像素解码完成：{frames.shape[0]} 帧")
     else:
         frames = decode_video_rows(
-            video_rows,
+            video_rows[n_condition:],
             str(paths["video_vae"]),
             num_latent_frames=request.video_latent_frames,
             latent_height=latent_height,

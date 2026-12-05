@@ -203,6 +203,41 @@ seconds at 24 fps. The run directory contains:
 After an interruption, run the exact same command to resume from the newest checkpoint. To start
 over, choose a new `--run-dir` or pass `--no-resume` explicitly.
 
+### First-frame image-to-video (FL2VA)
+
+Adding `--first-frame <image>` conditions the generation on that image's content (the model's
+FL2VA mode): the Qwen3-VL vision tower encodes the frame, its vision block enters the text
+sequence with 3-D M-RoPE and deepstack features, and the frame's VAE latent becomes a noised
+anchor row pinned at `t = 0.999` for every step. The plain text-to-video path is untouched —
+the same request without `--first-frame` produces byte-identical output.
+
+The tower weights are not part of the pinned download; produce them once, read-only, from the
+serving ComfyUI text-encoder checkpoint (BF16 `visual.*` subtree, ~1.2 GB):
+
+```bash
+.venv/bin/python scripts/extract_vision_tower.py \
+  --source /path/to/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  --output models/vision_tower.safetensors
+```
+
+```bash
+.venv/bin/h3stream generate \
+  --model-dir models \
+  --run-dir runs/first-frame-demo \
+  --output runs/first-frame-demo/output.mp4 \
+  --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
+  --first-frame first-frame.png \
+  --width 640 --height 384 --seconds 5 --steps 2 --seed 21 \
+  --text-tokens 384 \
+  --schedule piflow --dwd --transformer models/pih3_transformer_mlx_q4.safetensors \
+  --audio \
+  --i-understand-experimental
+```
+
+The vision block occupies roughly `(height / 32) * (width / 32) + 16` text-encoder tokens on
+top of the prompt, so raise `--text-tokens` accordingly (384 covers 640×384). The run directory
+additionally caches `text_condition_i2v.npz`, keyed on the prompt *and* the image bytes.
+
 ## Performance notes
 
 On the verified M4 16 GB system, each DiT step took approximately 2 minutes 54 seconds. The 16
