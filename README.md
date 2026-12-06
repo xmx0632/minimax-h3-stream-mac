@@ -75,6 +75,26 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
+## Quick start (fresh machine)
+
+```bash
+git clone https://github.com/xmx0632/minimax-h3-stream-mac.git && cd minimax-h3-stream-mac
+scripts/install.command                                   # venv + editable install
+zsh scripts/setup_models.sh                               # everything: 37.6 GiB pinned set + all
+                                                          # derived conditioning artifacts (~94 GiB
+                                                          # total; idempotent, resumable, see header)
+.venv/bin/h3stream doctor                                 # sanity check
+.venv/bin/h3stream generate --model-dir models --run-dir runs/demo \
+  --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \
+  --steps 2 --seed 21 --audio --schedule piflow --dwd \
+  --transformer models/pih3_transformer_mlx_q4.safetensors \
+  --first-frame your-image.png --text-tokens 384 --i-understand-experimental
+```
+
+`setup_models.sh` automates the whole provenance table below (skip parts with `SKIP_REF2VA=1` /
+`SKIP_FL2VA=1` / `SKIP_TURBO=1`; point `MODEL_DIR` at an external SSD). Expected runtimes and
+memory footprints per resolution and mode are collected in [`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## Environment check
 
 ```bash

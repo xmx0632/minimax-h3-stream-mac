@@ -72,6 +72,26 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
+## 快速开始（全新机器）
+
+```bash
+git clone https://github.com/xmx0632/minimax-h3-stream-mac.git && cd minimax-h3-stream-mac
+scripts/install.command                                   # 建虚拟环境 + 可编辑安装
+zsh scripts/setup_models.sh                               # 一键拉齐：37.6 GiB 固定模型集 + 全部
+                                                          # 派生条件生成产物（合计约 94 GiB；
+                                                          # 幂等、断点续传，见脚本头部说明）
+.venv/bin/h3stream doctor                                 # 环境自检
+.venv/bin/h3stream generate --model-dir models --run-dir runs/demo \
+  --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \
+  --steps 2 --seed 21 --audio --schedule piflow --dwd \
+  --transformer models/pih3_transformer_mlx_q4.safetensors \
+  --first-frame your-image.png --text-tokens 384 --i-understand-experimental
+```
+
+`setup_models.sh` 把下面的来源表全部自动化（`SKIP_REF2VA=1` / `SKIP_FL2VA=1` /
+`SKIP_TURBO=1` 可跳过对应部分；`MODEL_DIR` 可指到外置 SSD）。各分辨率/方式的实测耗时与
+内存占用见 [`BENCHMARKS.zh-CN.md`](BENCHMARKS.zh-CN.md)。
+
 ## 检查环境
 
 ```bash
