@@ -298,9 +298,20 @@ cross-checked against a plain-torch reference any time: `scripts/verify_vision_r
 
 ## Performance notes
 
-On the verified M4 16 GB system, each DiT step took approximately 2 minutes 54 seconds. The 16
-sampling steps took about 46 minutes; prompt encoding, initialization, video and audio decoding, and
-muxing brought a normal run to approximately 50–52 minutes.
+Measured on the 16 GB Mac across the validated resolution ladder (2-step pi-H3 + DWD + audio,
+5.17 s clips):
+
+| Canvas | Mode | Wall time | Peak MLX active |
+|---|---|---|---|
+| 640×384 | T2V / keyframes / references | 0.13–0.15 h (8–9 min) | ~1.6 GiB |
+| 864×480 | references (ref2va base) | 0.28 h (17 min) | 2.59 GiB |
+| 1344×768 | T2V | 1.06 h (64 min) | 3.36 GiB |
+| 1344×768 | references (ref2va base) | 1.11 h (67 min) | 4.18 GiB |
+
+A DiT step costs ~2 minutes at 640×384, ~8 minutes at 864×480 and ~33 minutes at 1344×768 —
+global attention grows super-linearly with the packed row count, while the conditioning itself
+adds only ~3 minutes of encode/decode around it. The original 16-step configuration at 640×384
+still runs about 50–52 minutes end to end.
 
 The low-memory design rereads the DiT core at every step. A 16-step run therefore requests roughly
 180 GB (about 168 GiB) of logical model reads. Reads are not SSD writes; the 16 recovery checkpoints
@@ -309,6 +320,10 @@ written by one run total only about 50 MiB.
 ## Known limitations
 
 - Apple Silicon and MLX only
+- The verified resolution range is 640×384 through 1344×768 (the model's released 768-short-edge
+  budget). At 1344×768 expect ~65 minutes per clip and roughly +200 MB of swap per run
+  (lower resolutions leave swap flat); detail gains over 480p are real (+54% normalized
+  sharpness vs 640×384) but eye-scale identity details still soften at 480p
 - The primary verified configuration is 640×384, 124 frames, and 16 steps
 - Visual quality, motion consistency, and audio content depend on the model, prompt, and seed
 - Global attention cannot generate unrelated tiles independently like a CNN scan
