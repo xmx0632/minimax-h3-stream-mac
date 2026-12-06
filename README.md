@@ -124,22 +124,34 @@ minimax-h3-stream-mac/models/
 └── vision_tower.safetensors       1.2 GiB   (local extraction, see below)
 ```
 
-The pinned set downloads from
+Every file below is reproducible on a fresh machine — nothing depends on an unlocated local
+artifact. The pinned set downloads from
 [ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit)
-(revision `9c92735`; `h3stream manifest --json` lists every file's size and SHA-256). The one
-exception is `vision_tower.safetensors`: the released `text_encoder.safetensors` is the
-text-only subset and carries no vision weights, so the tower is copied **read-only** from the
-serving ComfyUI environment's text encoder
-(`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, its BF16 `visual.*` subtree — 351 tensors,
-1.19 GB) with `scripts/extract_vision_tower.py`; the extracted file's SHA-256 is
-`91945f8babbee21d93edd24353396718e7486fc82d12662d55f10a73cf7504fb`. Only the image
-conditioning flags (`--first-frame` / `--last-frame` / `--reference-image`) need it.
+(revision `9c92735`; `h3stream manifest --json` lists every file's size and SHA-256). The
+derived files come from two more public repositories and the two repo scripts:
 
-`models/pih3_ref2va_mlx_q4.safetensors` (12.65 GB, SHA-256
-`e61da410f6267ebd6f0cd318826d16f2f4684d616edb8de81ce3eea4e6ef2cd7`) is likewise a local
-conversion, not a download: `scripts/convert_pih3_pruned.py` merges the serving environment's
-Ref2VA pruned base (`minimax_h3_ref2va_pruned_int8_convrot.safetensors`, read-only) with the
-pi-H3 2-step DWD adapter, exactly as for the FL2VA base.
+| File in `models/` | HuggingFace source | Produced by |
+|---|---|---|
+| transformer / text_encoder / video_vae / audio_vae / tokenizer / `turbo_lora.safetensors` | [ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit) | `h3stream download` |
+| `vision_tower.safetensors` (1.19 GB, SHA-256 `91945f8b…`) | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | `scripts/extract_vision_tower.py` (BF16 `visual.*` copy) |
+| `pih3_transformer_mlx_q4.safetensors` (FL2VA 2-step base) | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` + [Lakonik/pi-H3](https://huggingface.co/Lakonik/pi-H3) → `pi_h3_2step_dwd_adapter_int8_convrot.safetensors` | `scripts/convert_pih3_pruned.py` |
+| `pih3_ref2va_mlx_q4.safetensors` (12.65 GB, SHA-256 `e61da410…`) | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors` + the same Lakonik adapter | `scripts/convert_pih3_pruned.py` |
+
+Fresh-machine recipe after `h3stream download --audio --accept-model-license`:
+
+```bash
+# 1. vision tower (needed by --first-frame / --last-frame / --reference-image)
+huggingface-cli download Comfy-Org/MiniMax-H3   text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors --local-dir comfy-models
+.venv/bin/python scripts/extract_vision_tower.py   --source comfy-models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors   --output models/vision_tower.safetensors
+
+# 2. pi-H3 2-step bases (FL2VA and/or Ref2VA partitions)
+huggingface-cli download Comfy-Org/MiniMax-H3   diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors --local-dir comfy-models
+huggingface-cli download Lakonik/pi-H3   pi_h3_2step_dwd_adapter_int8_convrot.safetensors --local-dir comfy-models/loras
+.venv/bin/python scripts/convert_pih3_pruned.py   --base comfy-models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors   --adapter comfy-models/loras/pi_h3_2step_dwd_adapter_int8_convrot.safetensors   --output models/pih3_ref2va_mlx_q4.safetensors
+```
+
+(`turbo_lora_v4_600_ema.safetensors`, if present, predates this toolkit's verified set and has
+no confirmed public source; the verified Turbo path uses `turbo_lora.safetensors` above.)
 
 The local `models/` directory is ignored by Git and will never be included in a normal commit.
 

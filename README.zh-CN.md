@@ -119,15 +119,41 @@ minimax-h3-stream-mac/models/
 └── vision_tower.safetensors       1.2 GiB   （本地提取，见下）
 ```
 
-固定版本从
+**全新机器复现**：以下所有文件都有公开 HuggingFace 来源，不依赖任何未定位的本地文件。固定版本从
 [ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit)
-下载（修订 `9c92735`；`h3stream manifest --json` 列出每个文件的体积与 SHA-256）。唯一的例外是
-`vision_tower.safetensors`：发布的 `text_encoder.safetensors` 是纯文本子集、不含视觉权重，所以视觉塔
-用 `scripts/extract_vision_tower.py` 从现役 ComfyUI 环境的文本编码器
-（`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` 的 BF16 `visual.*` 子树，351 张量 / 1.19 GB）**只读**
-复制而来，提取产物的 SHA-256 为
-`91945f8babbee21d93edd24353396718e7486fc82d12662d55f10a73cf7504fb`。只有图像条件类参数
-（`--first-frame` / `--last-frame` / `--reference-image`）需要它。
+下载（修订 `9c92735`；`h3stream manifest --json` 列出每个文件的体积与 SHA-256）；派生文件来自另外
+两个公开仓库与本仓库的两个脚本：
+
+| `models/` 文件 | HuggingFace 来源 | 生成方式 |
+|---|---|---|
+| transformer / text_encoder / video_vae / audio_vae / tokenizer / `turbo_lora.safetensors` | [ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit](https://huggingface.co/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit) | `h3stream download` |
+| `vision_tower.safetensors`（1.19 GB，SHA-256 `91945f8b…`） | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | `scripts/extract_vision_tower.py`（BF16 `visual.*` 只读复制） |
+| `pih3_transformer_mlx_q4.safetensors`（FL2VA 2 步基座） | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` + [Lakonik/pi-H3](https://huggingface.co/Lakonik/pi-H3) → `pi_h3_2step_dwd_adapter_int8_convrot.safetensors` | `scripts/convert_pih3_pruned.py` |
+| `pih3_ref2va_mlx_q4.safetensors`（12.65 GB，SHA-256 `e61da410…`） | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors` + 同一 Lakonik 适配器 | `scripts/convert_pih3_pruned.py` |
+
+`h3stream download --audio --accept-model-license` 之后的复现命令：
+
+```bash
+# 1. 视觉塔（--first-frame / --last-frame / --reference-image 需要）
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors --local-dir comfy-models
+.venv/bin/python scripts/extract_vision_tower.py \
+  --source comfy-models/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  --output models/vision_tower.safetensors
+
+# 2. pi-H3 2 步基座（FL2VA 和/或 Ref2VA 分区）
+huggingface-cli download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors --local-dir comfy-models
+huggingface-cli download Lakonik/pi-H3 \
+  pi_h3_2step_dwd_adapter_int8_convrot.safetensors --local-dir comfy-models/loras
+.venv/bin/python scripts/convert_pih3_pruned.py \
+  --base comfy-models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --adapter comfy-models/loras/pi_h3_2step_dwd_adapter_int8_convrot.safetensors \
+  --output models/pih3_ref2va_mlx_q4.safetensors
+```
+
+（若存在 `turbo_lora_v4_600_ema.safetensors`，它早于本工具的验证集、无确认公开来源；已验证的
+Turbo 路径用上表的 `turbo_lora.safetensors`。）
 
 本地 `models/` 已被 Git 忽略，正常提交不会把这些模型上传到 GitHub。
 
