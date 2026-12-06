@@ -98,6 +98,8 @@ zsh scripts/setup_models.sh                               # everything: 37.6 GiB
 `setup_models.sh` automates the whole provenance table below (skip parts with `SKIP_REF2VA=1` /
 `SKIP_FL2VA=1` / `SKIP_TURBO=1`; point `MODEL_DIR` at an external SSD). Scenario-by-scenario runnable scripts live in [`examples/`](examples/).
 
+**AI agents**: operational skills for Codex / Claude Code live in [`skills/`](skills/) (setup, generation modes, verification), indexed by `AGENTS.md` at the repo root and mirrored for Claude Code under `.claude/skills/`.
+
 Expected runtimes and
 memory footprints per resolution and mode are collected in [`BENCHMARKS.md`](BENCHMARKS.md).
 

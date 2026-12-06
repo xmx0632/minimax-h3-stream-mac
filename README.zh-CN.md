@@ -95,6 +95,8 @@ zsh scripts/setup_models.sh                               # 一键拉齐：37.6 
 `setup_models.sh` 把下面的来源表全部自动化（`SKIP_REF2VA=1` / `SKIP_FL2VA=1` /
 `SKIP_TURBO=1` 可跳过对应部分；`MODEL_DIR` 可指到外置 SSD）。分场景可直接运行的样例脚本见 [`examples/`](examples/)。
 
+**AI 智能体**：给 Codex / Claude Code 用的操作技能在 `skills/` 目录（环境搭建、各生成模式、输出验证三个 skill），由仓库根部的 `AGENTS.md` 索引，并为 Claude Code 镜像到 `.claude/skills/`。
+
 各分辨率/方式的实测耗时与
 内存占用见 [`BENCHMARKS.zh-CN.md`](BENCHMARKS.zh-CN.md)。
 
