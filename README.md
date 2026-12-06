@@ -80,9 +80,13 @@ python3 -m venv .venv
 ```bash
 git clone https://github.com/xmx0632/minimax-h3-stream-mac.git && cd minimax-h3-stream-mac
 scripts/install.command                                   # venv + editable install
+# plain network:
 zsh scripts/setup_models.sh                               # everything: 37.6 GiB pinned set + all
                                                           # derived conditioning artifacts (~94 GiB
                                                           # total; idempotent, resumable, see header)
+# mainland-China mirror (forwards to huggingface-cli/hf AND this toolkit's pinned-set
+# downloader, which reads HUGGING_FACE_BASE_URL):
+#   HF_ENDPOINT=https://hf-mirror.com zsh scripts/setup_models.sh
 .venv/bin/h3stream doctor                                 # sanity check
 .venv/bin/h3stream generate --model-dir models --run-dir runs/demo \
   --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \

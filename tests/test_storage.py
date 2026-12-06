@@ -243,3 +243,21 @@ class SpaceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_artifact_url_honors_mirror_env(monkeypatch):
+    from h3stream.manifest import H3_REVISION, HUGGING_FACE_BASE_URL, get_artifact
+
+    artifact = get_artifact("tokenizer")
+    default = artifact.url
+    assert default.startswith(HUGGING_FACE_BASE_URL)
+
+    monkeypatch.setenv("HUGGING_FACE_BASE_URL", "https://hf-mirror.com")
+    mirrored = artifact.url
+    assert mirrored.startswith("https://hf-mirror.com/")
+    assert mirrored.endswith("/resolve/" + H3_REVISION + "/tokenizer.json")
+    assert mirrored.count("hf-mirror.com") == 1 and "huggingface.co" not in mirrored
+
+    # a trailing slash on the override must not double up
+    monkeypatch.setenv("HUGGING_FACE_BASE_URL", "https://hf-mirror.com/")
+    assert artifact.url == mirrored

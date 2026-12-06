@@ -77,9 +77,13 @@ python3 -m venv .venv
 ```bash
 git clone https://github.com/xmx0632/minimax-h3-stream-mac.git && cd minimax-h3-stream-mac
 scripts/install.command                                   # 建虚拟环境 + 可编辑安装
+# 网络正常：
 zsh scripts/setup_models.sh                               # 一键拉齐：37.6 GiB 固定模型集 + 全部
-                                                          # 派生条件生成产物（合计约 94 GiB；
-                                                          # 幂等、断点续传，见脚本头部说明）
+# 国内镜像（同时转发给 huggingface-cli/hf 与本工具的固定集下载器——后者读取
+# HUGGING_FACE_BASE_URL）：
+#   HF_ENDPOINT=https://hf-mirror.com zsh scripts/setup_models.sh
+# （setup_models.sh 拉齐 37.6 GiB 固定模型集 + 全部派生条件生成产物，合计约 94 GiB；
+#   幂等、断点续传，见脚本头部说明）
 .venv/bin/h3stream doctor                                 # 环境自检
 .venv/bin/h3stream generate --model-dir models --run-dir runs/demo \
   --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \

@@ -8,6 +8,7 @@ Git-LFS object ids are SHA-256 digests of the complete large files.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterator, Mapping
@@ -57,10 +58,13 @@ class ModelArtifact:
 
     @property
     def url(self) -> str:
+        # HUGGING_FACE_BASE_URL redirects the pinned set to a mirror, e.g.
+        # https://hf-mirror.com, for networks where huggingface.co is unreachable.
+        base = os.environ.get("HUGGING_FACE_BASE_URL") or HUGGING_FACE_BASE_URL
         repo = quote(self.repo_id, safe="/")
         revision = quote(self.revision, safe="")
         path = quote(self.repo_path, safe="/")
-        return f"{HUGGING_FACE_BASE_URL}/{repo}/resolve/{revision}/{path}"
+        return f"{base.rstrip('/')}/{repo}/resolve/{revision}/{path}"
 
 
 H3_ARTIFACTS: tuple[ModelArtifact, ...] = (

@@ -29,6 +29,15 @@ SCRIPT_DIR="${0:A:h}"
 PROJECT_DIR="${SCRIPT_DIR:h}"
 cd "${PROJECT_DIR}"
 
+# Mainland-China mirror: set HF_ENDPOINT (standard huggingface_hub variable) before running,
+# e.g.  HF_ENDPOINT=https://hf-mirror.com zsh scripts/setup_models.sh
+# It is forwarded to both huggingface-cli/hf and this toolkit's pinned-set downloader.
+if [[ -n "${HF_ENDPOINT:-}" ]]; then
+  export HF_ENDPOINT
+  export HUGGING_FACE_BASE_URL="${HF_ENDPOINT}"
+  echo "使用 HuggingFace 镜像：$HF_ENDPOINT"
+fi
+
 MODEL_DIR="${MODEL_DIR:-models}"
 CACHE_DIR="${CACHE_DIR:-comfy-models}"
 VENV_PY=".venv/bin/python"
