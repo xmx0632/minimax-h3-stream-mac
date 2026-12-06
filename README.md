@@ -103,6 +103,25 @@ zsh scripts/setup_models.sh                               # everything: 37.6 GiB
 Expected runtimes and
 memory footprints per resolution and mode are collected in [`BENCHMARKS.md`](BENCHMARKS.md).
 
+## One prompt for your AI
+
+On a machine that already has Claude Code or Codex installed, open a terminal in an empty
+directory and paste this — it sets up the whole environment and runs a basic generation test:
+
+```text
+Clone https://github.com/xmx0632/minimax-h3-stream-mac.git, then set up its full runtime:
+read AGENTS.md and the skills under skills/ first and follow them. Install the venv
+(scripts/install.command), fetch every model with zsh scripts/setup_models.sh (if downloads
+fail, retry with HF_ENDPOINT=https://hf-mirror.com), then verify with
+.venv/bin/h3stream doctor and .venv/bin/h3stream verify --model-dir models --audio.
+Finally run the basic generation test: zsh examples/01-t2v-640.zsh (expect ~8 minutes on an
+M1 Pro), check the output with ffprobe (640x384, ~5.17 s, h264 + AAC), and report the wall
+time, peak MLX memory from the log, and the output path. Do not modify any model files.
+```
+
+Claude Code picks this up through `CLAUDE.md` + `.claude/skills/`, Codex through `AGENTS.md`;
+both route to the same operational manuals in `skills/`.
+
 ## Environment check
 
 ```bash

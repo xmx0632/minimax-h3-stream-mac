@@ -100,6 +100,25 @@ zsh scripts/setup_models.sh                               # 一键拉齐：37.6 
 各分辨率/方式的实测耗时与
 内存占用见 [`BENCHMARKS.zh-CN.md`](BENCHMARKS.zh-CN.md)。
 
+## 给 AI 的一段上手提示词
+
+新机器上已装好 Claude Code 或 Codex 时，在空目录打开终端，把下面这段直接发给它——即可装好整个
+运行环境并完成一次基本生成测试：
+
+```text
+克隆 https://github.com/xmx0632/minimax-h3-stream-mac.git 并搭建完整运行环境：先读根目录
+AGENTS.md 和 skills/ 下的三个技能文档并照做。用 scripts/install.command 装虚拟环境；用
+zsh scripts/setup_models.sh 拉齐全部模型（下载失败就改用
+HF_ENDPOINT=https://hf-mirror.com zsh scripts/setup_models.sh）；用
+.venv/bin/h3stream doctor 和 .venv/bin/h3stream verify --model-dir models --audio 验证。
+最后跑基本生成测试：zsh examples/01-t2v-640.zsh（M1 Pro 约 8 分钟），用 ffprobe 检查产物
+（640x384、约 5.17 秒、h264 + AAC），汇报耗时、日志里的 MLX 峰值内存和输出路径。
+不要改动任何模型文件。
+```
+
+Claude Code 经 `CLAUDE.md` + `.claude/skills/` 识别，Codex 经 `AGENTS.md` 识别，两者都路由到
+`skills/` 里同一套操作手册。
+
 ## 检查环境
 
 ```bash
