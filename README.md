@@ -150,8 +150,16 @@ huggingface-cli download Lakonik/pi-H3   pi_h3_2step_dwd_adapter_int8_convrot.sa
 .venv/bin/python scripts/convert_pih3_pruned.py   --base comfy-models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors   --adapter comfy-models/loras/pi_h3_2step_dwd_adapter_int8_convrot.safetensors   --output models/pih3_ref2va_mlx_q4.safetensors
 ```
 
-(`turbo_lora_v4_600_ema.safetensors`, if present, predates this toolkit's verified set and has
-no confirmed public source; the verified Turbo path uses `turbo_lora.safetensors` above.)
+`turbo_lora_v4_600_ema.safetensors` is
+[larryvrh/MiniMax-H3-Turbo-Lora](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora) →
+`minimax_h3_turbo_v4_step600_ema.safetensors`, verified by SHA-256
+(`5f3a626c…`, 779,849,816 bytes — byte-identical to the local copy):
+
+```bash
+huggingface-cli download larryvrh/MiniMax-H3-Turbo-Lora \
+  minimax_h3_turbo_v4_step600_ema.safetensors --local-dir .
+mv minimax_h3_turbo_v4_step600_ema.safetensors models/turbo_lora_v4_600_ema.safetensors
+```
 
 The local `models/` directory is ignored by Git and will never be included in a normal commit.
 

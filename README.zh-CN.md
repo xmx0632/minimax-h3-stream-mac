@@ -152,8 +152,16 @@ huggingface-cli download Lakonik/pi-H3 \
   --output models/pih3_ref2va_mlx_q4.safetensors
 ```
 
-（若存在 `turbo_lora_v4_600_ema.safetensors`，它早于本工具的验证集、无确认公开来源；已验证的
-Turbo 路径用上表的 `turbo_lora.safetensors`。）
+`turbo_lora_v4_600_ema.safetensors` 来自
+[larryvrh/MiniMax-H3-Turbo-Lora](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora) →
+`minimax_h3_turbo_v4_step600_ema.safetensors`，已按 SHA-256 核对（`5f3a626c…`，
+779,849,816 字节，与本地副本逐字节一致）：
+
+```bash
+huggingface-cli download larryvrh/MiniMax-H3-Turbo-Lora \
+  minimax_h3_turbo_v4_step600_ema.safetensors --local-dir .
+mv minimax_h3_turbo_v4_step600_ema.safetensors models/turbo_lora_v4_600_ema.safetensors
+```
 
 本地 `models/` 已被 Git 忽略，正常提交不会把这些模型上传到 GitHub。
 
