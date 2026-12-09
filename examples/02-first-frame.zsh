@@ -11,7 +11,7 @@ echo "== 首帧图生视频（FL2VA） -> $RUN"
 .venv/bin/h3stream generate \
   --model-dir "$MODEL_DIR" --run-dir "$RUN" --output "$RUN/output.mp4" \
   --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
-  --width 640 --height 384 --steps 2 --seed 21 --text-tokens 384 --audio \
+  --width 640 --height 384 --steps 2 --seed 21 --audio \
   --schedule piflow --dwd --transformer "$MODEL_DIR/pih3_transformer_mlx_q4.safetensors" \
   --first-frame "${2:?需要首帧图片路径}" --i-understand-experimental
 echo "完成：$RUN/output.mp4"

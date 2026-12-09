@@ -134,7 +134,7 @@ def _load_or_encode_text(
     if len(token_ids) > request.text_tokens_budget:
         raise ValueError(
             f"prompt has {len(token_ids)} tokens, over configured budget {request.text_tokens_budget}; "
-            "shorten it or raise --text-tokens"
+            "shorten it, raise --text-tokens, or pass --text-tokens auto"
         )
     hidden = encode_token_ids(
         MLXTensorStore(paths["text_encoder"]),
@@ -219,7 +219,7 @@ def _load_or_encode_text_i2v(
         raise ValueError(
             f"keyframe request needs {vision_tokens + label_and_prompt} text-encoder tokens "
             f"(vision blocks {vision_tokens}), over configured budget {request.text_tokens_budget}; "
-            "raise --text-tokens"
+            "raise --text-tokens or pass --text-tokens auto"
         )
     hidden, tags = encode_vision_request(
         MLXTensorStore(paths["text_encoder"]),
@@ -298,7 +298,7 @@ def _load_or_encode_text_refs(
         raise ValueError(
             f"reference-image request needs {vision_tokens + label_and_prompt} text-encoder tokens "
             f"(vision blocks {vision_tokens}), over configured budget {request.text_tokens_budget}; "
-            "raise --text-tokens"
+            "raise --text-tokens or pass --text-tokens auto"
         )
     hidden, tags = encode_vision_request(
         MLXTensorStore(paths["text_encoder"]),

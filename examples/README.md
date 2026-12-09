@@ -15,5 +15,9 @@ directory as the first argument (default `models`) and run into `runs/<scenario>
 | `07-turbo-4step.zsh` | Turbo 4-step LoRA, uniform schedule | pinned base |
 | `08-reference-768p.zsh` | reference image at 1344×768 | Ref2VA partition base |
 
-Image/audio arguments are required where the scenario needs them. Token budgets are preset to
-the validated values; raise `--text-tokens` when adding more references.
+Image/audio arguments are required where the scenario needs them. The scripts leave
+`--text-tokens` at its default `auto`, which counts the prompt and every conditioning image
+before the run and sizes the budget to fit — so lengthening a prompt or adding references needs
+no edit. The earlier presets (384 / 512 / 640) only gated whether a run could start; the budget
+is part of the saved request but never enters the computation, so the measured results in
+`BENCHMARKS.md` are unaffected.

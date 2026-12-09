@@ -92,7 +92,7 @@ zsh scripts/setup_models.sh                               # everything: 37.6 GiB
   --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \
   --steps 2 --seed 21 --audio --schedule piflow --dwd \
   --transformer models/pih3_transformer_mlx_q4.safetensors \
-  --first-frame your-image.png --text-tokens 384 --i-understand-experimental
+  --first-frame your-image.png --i-understand-experimental
 ```
 
 `setup_models.sh` automates the whole provenance table below (skip parts with `SKIP_REF2VA=1` /
@@ -349,18 +349,24 @@ serving ComfyUI text-encoder checkpoint (BF16 `visual.*` subtree, ~1.2 GB):
   --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
   --first-frame first-frame.png \
   --width 640 --height 384 --seconds 5 --steps 2 --seed 21 \
-  --text-tokens 384 \
   --schedule piflow --dwd --transformer models/pih3_transformer_mlx_q4.safetensors \
   --audio \
   --i-understand-experimental
 ```
 
-The vision block occupies roughly `(height / 32) * (width / 32) + 16` text-encoder tokens on
-top of the prompt, so raise `--text-tokens` accordingly (384 covers 640×384). The run directory
-additionally caches `text_condition_i2v.npz` (keyframes) or `text_condition_refs.npz`
-(references), keyed on the prompt *and* every conditioning file's bytes. The tower port can be
-cross-checked against a plain-torch reference any time: `scripts/verify_vision_reference.py`
-(writes the reference from the serving checkpoint, run inside the ComfyUI venv) followed by
+Every conditioning image adds text-encoder rows on top of the prompt: `(resized height / 32) *
+(resized width / 32)` vision tokens plus a short `<Picture n>:` label (249 rows for one
+640×384 image). `--text-tokens` therefore defaults to `auto`: before the run starts the CLI
+counts the prompt and every conditioning image, then sets the budget to the next multiple of
+64 — never below 256 or above 2048, and it refuses to start when even that is not enough.
+Pass an integer only to enforce a stricter cap; `h3stream plan --model-dir models …` prints
+what `auto` decided. Large reference images can still exceed 2048 on their own (a 1672×941
+image is 1,511 rows): the run then refuses to start and names the largest size each image can
+keep. The run directory additionally caches `text_condition_i2v.npz`
+(keyframes) or `text_condition_refs.npz` (references), keyed on the prompt *and* every
+conditioning file's bytes. The tower port can be cross-checked against a plain-torch
+reference any time: `scripts/verify_vision_reference.py` (writes the reference from the
+serving checkpoint, run inside the ComfyUI venv) followed by
 `scripts/compare_vision_port.py` (this venv; fp32 agreement is ~2e-5 relative).
 
 ## Performance notes

@@ -89,7 +89,7 @@ zsh scripts/setup_models.sh                               # 一键拉齐：37.6 
   --output runs/demo/output.mp4 --prompt "..." --width 640 --height 384 \
   --steps 2 --seed 21 --audio --schedule piflow --dwd \
   --transformer models/pih3_transformer_mlx_q4.safetensors \
-  --first-frame your-image.png --text-tokens 384 --i-understand-experimental
+  --first-frame your-image.png --i-understand-experimental
 ```
 
 `setup_models.sh` 把下面的来源表全部自动化（`SKIP_REF2VA=1` / `SKIP_FL2VA=1` /
@@ -318,7 +318,6 @@ mv minimax_h3_turbo_v4_step600_ema.safetensors models/turbo_lora_v4_600_ema.safe
   --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
   --first-frame first.png --last-frame last.png \
   --width 640 --height 384 --seconds 5 --steps 2 --seed 21 \
-  --text-tokens 640 \
   --schedule piflow --dwd --transformer models/pih3_transformer_mlx_q4.safetensors \
   --audio \
   --i-understand-experimental
@@ -326,7 +325,7 @@ mv minimax_h3_turbo_v4_step600_ema.safetensors models/turbo_lora_v4_600_ema.safe
 
 **ref2va 基座**：`models/pih3_ref2va_mlx_q4.safetensors`（12.65 GB，SHA-256 `e61da410…`）同为本地转换产物——用与 FL2VA 相同的 `scripts/convert_pih3_pruned.py`，把现役环境的 Ref2VA 剪枝基座（`minimax_h3_ref2va_pruned_int8_convrot.safetensors`，只读）与 pi-H3 2 步 DWD 适配器合并。参考条件行在 `--transformer` 指向它时才是按训练分布的行为。角色定妆建议用六段式提示词规范（subject_definitions → summary → retention_analysis → detailed_description → overall_soundscape → non_diegetic_music），台词写 `<d>[中文] 台词。</d>`；自由提示词也可用。
 
-**token 预算**：每个视觉块约占 `(高/32) × (宽/32) + 16` 个文本编码 token（640×384 单图约 260，双图约 520），记得抬高 `--text-tokens`。I2V/参考运行分别缓存 `text_condition_i2v.npz` / `text_condition_refs.npz`，键值包含提示词**和**全部条件文件的字节。
+**token 预算**：每张条件图都会在提示词之外增加文本编码行——`(缩放后高/32) × (缩放后宽/32)` 个视觉 token，加一个很短的 `<Picture n>:` 标签（640×384 单图共 249 行）。所以 `--text-tokens` 默认是 `auto`：开跑前 CLI 先数清提示词和每张条件图，把预算定到下一个 64 的倍数，下限 256、上限 2048，连这个都不够就拒绝启动。只有想卡更严的上限时才传整数；`h3stream plan --model-dir models …` 会打印 `auto` 的判定结果。大尺寸参考图本身就可能超过 2048（一张 1672×941 的图占 1,511 行），这时同样拒绝启动，并在报错里给出每张图能保留的最大尺寸。I2V/参考运行分别缓存 `text_condition_i2v.npz` / `text_condition_refs.npz`，键值包含提示词**和**全部条件文件的字节。
 
 **交叉验证脚本**：`scripts/verify_vision_reference.py`（ComfyUI venv 里跑 torch 参考）+ `scripts/compare_vision_port.py`（本 venv 对拍视觉塔，fp32 相对误差 ~2e-5）。
 

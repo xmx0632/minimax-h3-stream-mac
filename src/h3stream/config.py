@@ -13,6 +13,7 @@ FRAME_CHUNK = 17
 FRAME_REMAINDER = 5
 CANVAS_MULTIPLE = 32
 DEFAULT_TEXT_TOKENS = 256
+MAX_TEXT_TOKENS = 2048
 
 
 def align_frames(value: int) -> int:
@@ -91,8 +92,8 @@ class H3Request:
             raise ValueError(f"H3 output is fixed at {FPS} fps")
         if not 1 <= self.steps <= 100:
             raise ValueError("steps must be between 1 and 100")
-        if not 1 <= self.text_tokens_budget <= 2048:
-            raise ValueError("text_tokens_budget must be between 1 and 2048")
+        if not 1 <= self.text_tokens_budget <= MAX_TEXT_TOKENS:
+            raise ValueError(f"text_tokens_budget must be between 1 and {MAX_TEXT_TOKENS}")
         if self.query_chunk not in (32, 64, 128, 256, 512):
             raise ValueError("query_chunk must be one of 32, 64, 128, 256, 512")
         if not isinstance(self.lora, str):

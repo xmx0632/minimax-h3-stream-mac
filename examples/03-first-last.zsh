@@ -11,7 +11,7 @@ echo "== 首尾帧锚定 -> $RUN"
 .venv/bin/h3stream generate \
   --model-dir "$MODEL_DIR" --run-dir "$RUN" --output "$RUN/output.mp4" \
   --prompt "A modern desktop computer on a clean dark desk, cinematic lighting" \
-  --width 640 --height 384 --steps 2 --seed 21 --text-tokens 640 --audio \
+  --width 640 --height 384 --steps 2 --seed 21 --audio \
   --schedule piflow --dwd --transformer "$MODEL_DIR/pih3_transformer_mlx_q4.safetensors" \
   --first-frame "${2:?需要首帧图片}" --last-frame "${3:?需要尾帧图片}" \
   --i-understand-experimental

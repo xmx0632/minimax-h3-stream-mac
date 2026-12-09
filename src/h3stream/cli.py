@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 import json
 from pathlib import Path
 import sys
 
 from .benchmark import run_mps_probe
-from .config import H3Request, frames_for_seconds
+from .config import DEFAULT_TEXT_TOKENS, H3Request, frames_for_seconds
 from .doctor import run_doctor
 from .layout import build_virtual_layout, save_virtual_layout
-from .manifest import format_bytes, iter_artifacts, total_download_size
-from .planner import build_plan
+from .manifest import format_bytes, get_artifact, iter_artifacts, total_download_size
+from .planner import PlanReport, build_plan
 from .runner import (
     ExperimentalConsentError,
     ModelSetError,
@@ -22,6 +22,13 @@ from .runner import (
     verify_model_paths,
 )
 from .storage import StorageError, artifact_path, download_artifact, preflight_artifacts
+from .text_budget import (
+    AUTO_TEXT_TOKENS,
+    TextTokenBudgetError,
+    fit_text_tokens_budget,
+    measure_text_tokens,
+    parse_text_tokens,
+)
 
 
 def _json(value: object) -> None:
@@ -36,7 +43,9 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         frames=frames_for_seconds(args.seconds),
         steps=args.steps,
         seed=args.seed,
-        text_tokens_budget=args.text_tokens,
+        # ``auto`` is resolved against the model directory by _resolve_text_tokens; the
+        # default budget stands in until then so the request can be validated on its own.
+        text_tokens_budget=args.text_tokens if isinstance(args.text_tokens, int) else DEFAULT_TEXT_TOKENS,
         query_chunk=args.query_chunk,
         decode_audio=args.audio,
         lora=str(args.lora) if args.lora else "",
@@ -53,6 +62,64 @@ def _request_from_args(args: argparse.Namespace) -> H3Request:
         reference_audios=tuple(str(path) for path in args.reference_audio) if args.reference_audio else (),
 
     )
+
+
+def _text_tokens_note(report: dict[str, object]) -> str:
+    if report["required"] is None:
+        return (
+            f"文字预算（--text-tokens auto）：{report['reason']}，"
+            f"暂按默认 {report['budget']} 估算；模型就位后重新运行即得准确值"
+        )
+    return (
+        f"文字预算（--text-tokens auto）：实际需要 {report['required']} token"
+        f"（提示词 {report['prompt']}、视觉块 {report['vision_blocks']}、标签 {report['labels']}），"
+        f"预算设为 {report['budget']}"
+    )
+
+
+def _resolve_text_tokens(
+    request: H3Request, args: argparse.Namespace
+) -> tuple[H3Request, dict[str, object] | None]:
+    """Apply ``--text-tokens``: an integer is a strict cap; ``auto`` counts the request first.
+
+    ``generate`` needs the tokenizer anyway, so a missing one is an error there. ``plan`` and
+    ``prepare`` must work before any model exists, so they keep the default budget and say so.
+    Returns the request to run plus a report on what ``auto`` decided, or ``None`` when the
+    caller passed an explicit integer.
+    """
+
+    if args.text_tokens != AUTO_TEXT_TOKENS:
+        return request, None
+    tokenizer = artifact_path(args.model_dir, get_artifact("tokenizer"))
+    if not tokenizer.is_file():
+        if args.command == "generate":
+            raise TextTokenBudgetError(f"--text-tokens auto 要先数清提示词，但找不到分词器文件：{tokenizer}")
+        return request, {
+            "mode": AUTO_TEXT_TOKENS,
+            "budget": request.text_tokens_budget,
+            "required": None,
+            "reason": f"分词器文件不存在（{tokenizer}）",
+        }
+    try:
+        need = measure_text_tokens(tokenizer, request)
+    except OSError as exc:
+        raise TextTokenBudgetError(f"--text-tokens auto 读取提示词或条件文件失败：{exc}") from exc
+    budget = fit_text_tokens_budget(need)
+    return replace(request, text_tokens_budget=budget), {
+        "mode": AUTO_TEXT_TOKENS,
+        "budget": budget,
+        "required": need.total,
+        "prompt": need.prompt,
+        "vision_blocks": need.vision_blocks,
+        "labels": need.labels,
+    }
+
+
+def _plan_payload(plan: PlanReport, text_tokens: dict[str, object] | None) -> dict[str, object]:
+    payload = plan.as_dict()
+    if text_tokens is not None:
+        payload["text_tokens"] = text_tokens
+    return payload
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -73,11 +140,18 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    report = build_plan(_request_from_args(args))
-    _json(report.as_dict()) if args.json else print(report.render_text())
+    request, text_tokens = _resolve_text_tokens(_request_from_args(args), args)
+    plan = build_plan(request)
+    payload = _plan_payload(plan, text_tokens)
+    if args.json:
+        _json(payload)
+    else:
+        print(plan.render_text())
+        if text_tokens is not None:
+            print(_text_tokens_note(text_tokens))
     if args.save:
         args.save.parent.mkdir(parents=True, exist_ok=True)
-        args.save.write_text(json.dumps(report.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        args.save.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0
 
 
@@ -144,18 +218,22 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 def cmd_prepare(args: argparse.Namespace) -> int:
     """Create a resumable run directory without claiming the model can generate yet."""
 
-    request = _request_from_args(args)
+    request, text_tokens = _resolve_text_tokens(_request_from_args(args), args)
     plan = build_plan(request)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = args.run_root / f"h3-{stamp}"
     run_dir.mkdir(parents=True, exist_ok=False)
     (run_dir / "request.json").write_text(json.dumps(request.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (run_dir / "plan.json").write_text(json.dumps(plan.as_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (run_dir / "plan.json").write_text(
+        json.dumps(_plan_payload(plan, text_tokens), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     (run_dir / "STATUS.txt").write_text(
         "Prepared only. Real generation is available only through the explicit experimental-consent flag.\n",
         encoding="utf-8",
     )
     print(f"实验目录已准备：{run_dir}")
+    if text_tokens is not None:
+        print(_text_tokens_note(text_tokens))
     print("没有下载模型，也没有开始生成。")
     return 0
 
@@ -173,7 +251,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    request = _request_from_args(args)
+    request, text_tokens = _resolve_text_tokens(_request_from_args(args), args)
+    if text_tokens is not None:
+        print(_text_tokens_note(text_tokens), file=sys.stderr)
     try:
         summary = generate_experimental(
             request,
@@ -218,7 +298,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--seconds", type=float, default=5.0)
         p.add_argument("--steps", type=int, default=16)
         p.add_argument("--seed", type=int, default=42)
-        p.add_argument("--text-tokens", type=int, default=256)
+        p.add_argument(
+            "--text-tokens",
+            type=parse_text_tokens,
+            default=AUTO_TEXT_TOKENS,
+            help="文字编码 token 预算：auto（默认）先数清提示词和条件图再定；整数则是严格上限（1–2048）",
+        )
         p.add_argument("--query-chunk", type=int, default=256)
         p.add_argument("--audio", action="store_true")
         p.add_argument("--lora", type=Path, default=None, help="LoRA 适配器 safetensors 路径；缺省不加载")
@@ -247,6 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     plan = sub.add_parser("plan", help="计算帧数、token、空间、内存与时间")
     add_request_flags(plan)
+    plan.add_argument("--model-dir", type=Path, default=Path("models"), help="--text-tokens auto 据此读取分词器")
     plan.add_argument("--save", type=Path)
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(func=cmd_plan)
@@ -273,6 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     prepare = sub.add_parser("prepare", help="建立以后可续跑的实验目录，不下载、不生成")
     add_request_flags(prepare)
+    prepare.add_argument("--model-dir", type=Path, default=Path("models"), help="--text-tokens auto 据此读取分词器")
     prepare.add_argument("--run-root", type=Path, default=Path("runs"))
     prepare.set_defaults(func=cmd_prepare)
 
@@ -303,6 +390,9 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n已中止；.part 文件会保留供下次续传。", file=sys.stderr)
         return 130
+    except TextTokenBudgetError as exc:
+        print(f"文字预算无法确定：{exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         parser.error(str(exc))
     return 2
