@@ -1,6 +1,6 @@
 ---
 name: h3-video-generate
-description: Generate videos with the H3 streaming toolkit in any mode - plain T2V, first-frame I2V, first+last keyframes, reference images (Ref2VA), reference audio, turbo LoRA, 768p. Includes flag combinations, token budgets, long-run etiquette, and keeping speech-free shots free of whispered voices. Triggers: 生成视频, 出片, generate video, 文生视频, 首帧, 尾帧, 参考图, 音频参考, image to video, i2v, ref2va, turbo, 768p, 480p, 耳语, whisper.
+description: "Generate videos with the H3 streaming toolkit in any mode - plain T2V, first-frame I2V, first+last keyframes, reference images (Ref2VA), reference audio, turbo LoRA, 768p. Includes flag combinations, token budgets, long-run etiquette, and keeping speech-free shots free of whispered voices. Triggers: 生成视频, 出片, generate video, 文生视频, 首帧, 尾帧, 参考图, 音频参考, image to video, i2v, ref2va, turbo, 768p, 480p, 耳语, whisper."
 ---
 
 # H3 streaming video: generation modes

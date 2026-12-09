@@ -1,6 +1,6 @@
 ---
 name: h3-video-verify
-description: Verify and benchmark H3 generation outputs - ffprobe, frame extraction, PSNR against references, identity-marker signatures across frames, swap/memory deltas, and the T2V byte-identity regression. Triggers: 验证, 质检, 对比, verify output, benchmark, psnr, 一致性, consistency check.
+description: "Verify and benchmark H3 generation outputs - ffprobe, frame extraction, PSNR against references, identity-marker signatures across frames, swap/memory deltas, and the T2V byte-identity regression. Triggers: 验证, 质检, 对比, verify output, benchmark, psnr, 一致性, consistency check."
 ---
 
 # H3 streaming video: output verification

@@ -1,6 +1,6 @@
 ---
 name: h3-video-setup
-description: Build the MiniMax-H3 streaming video environment end to end on Apple Silicon (install venv, download all models incl. the derived conditioning artifacts, optional hf-mirror for mainland China). Triggers: 搭建环境, 装环境, setup, install, download models, 模型下载, 镜像下载, fresh machine, new machine.
+description: "Build the MiniMax-H3 streaming video environment end to end on Apple Silicon (install venv, download all models incl. the derived conditioning artifacts, optional hf-mirror for mainland China). Triggers: 搭建环境, 装环境, setup, install, download models, 模型下载, 镜像下载, fresh machine, new machine."
 ---
 
 # H3 streaming video: environment setup
